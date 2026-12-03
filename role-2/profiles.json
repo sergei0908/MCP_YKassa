@@ -1,0 +1,47 @@
+[
+  {
+    "shopId": "demo-bakery",
+    "name": "Кондитерская",
+    "prepaymentPercent": 50,
+    "catalog": [
+      {
+        "id": "berry-cake",
+        "name": "Ягодный торт на 20 порций",
+        "priceKopecks": 800000,
+        "materials": [
+          { "name": "Мука", "quantity": 600, "unit": "г" },
+          { "name": "Сливки", "quantity": 900, "unit": "г" },
+          { "name": "Ягодная начинка", "quantity": 500, "unit": "г" },
+          { "name": "Яйца", "quantity": 8, "unit": "шт." }
+        ]
+      },
+      {
+        "id": "extra-tier",
+        "name": "Дополнительный ярус",
+        "priceKopecks": 200000,
+        "materials": [
+          { "name": "Мука", "quantity": 220, "unit": "г" },
+          { "name": "Сливки", "quantity": 300, "unit": "г" },
+          { "name": "Ягодная начинка", "quantity": 160, "unit": "г" },
+          { "name": "Яйца", "quantity": 3, "unit": "шт." }
+        ]
+      }
+    ]
+  },
+  {
+    "shopId": "demo-florist",
+    "name": "Флорист",
+    "prepaymentPercent": 100,
+    "catalog": [
+      {
+        "id": "white-rose-bouquet",
+        "name": "Букет из 15 белых роз",
+        "priceKopecks": 450000,
+        "materials": [
+          { "name": "Белая роза", "quantity": 15, "unit": "шт." },
+          { "name": "Крафтовая упаковка", "quantity": 1, "unit": "шт." }
+        ]
+      }
+    ]
+  }
+]
