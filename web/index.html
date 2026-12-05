@@ -32,7 +32,7 @@
         </div>
       </div>
 
-      <!-- Dynamic Seller Switcher (built from profiles.json) -->
+      <!-- Dynamic Seller Switcher (built from /api/profiles or role-2/profiles.json) -->
       <div id="seller-tabs" class="flex items-center gap-1.5 bg-slate-100 p-1 rounded-xl"></div>
 
       <!-- Mode Switcher (Demo / Server API) -->
@@ -44,9 +44,9 @@
         <input
           id="api-base-url"
           type="text"
-          value="http://localhost:8000"
+          value=""
           class="hidden border border-slate-300 rounded-lg px-2 py-1 text-xs w-44 focus:outline-none focus:ring-2 focus:ring-indigo-500"
-          placeholder="http://localhost:8000"
+          placeholder="http://127.0.0.1:8000"
         />
         <button
           type="button"
@@ -74,7 +74,7 @@
         </span>
       </div>
 
-      <!-- Quick Prompts for Live Demo -->
+      <!-- Quick Prompts for Live Demo (synced with role-2/demo.txt) -->
       <div id="quick-prompts" class="px-3 py-2 bg-slate-50 border-b border-slate-100 flex flex-wrap gap-1.5"></div>
 
       <!-- Chat History -->
@@ -128,7 +128,7 @@
 
   <script>
     // =========================================================================
-    // 1. ТОЧНАЯ КОПИЯ role-2/profiles.json (fallback для file://)
+    // 1. ПРОФИЛИ ПО УМОЛЧАНИЮ (точная копия role-2/profiles.json)
     // =========================================================================
     const FALLBACK_PROFILES = [
       {
@@ -178,27 +178,43 @@
       }
     ];
 
+    // Быстрые реплики по role-2/demo.txt
     const QUICK_PROMPTS_BY_SHOP = {
       "demo-bakery": [
-        "Нужен ягодный торт на 20 порций, без орехов",
-        "На 12 декабря к 14:00",
-        "Добавьте, пожалуйста, дополнительный ярус",
-        "Пожелание: подпишите коробку «С днём рождения!»"
+        "Нужен ягодный торт на 20 порций, самовывоз 7 декабря. Сколько будет стоить?",
+        "В 14:00.",
+        "Да.",
+        "Добавьте ещё один ярус. Заберу в то же время."
       ],
       "demo-florist": [
-        "Нужен букет из 15 белых роз в крафтовой упаковке",
-        "На 12 декабря к 10:00"
+        "Нужен букет из белых роз к 7 декабря, заберу сам в 18:00.",
+        "Да, такой подойдёт."
       ]
     };
 
+    const MONTHS_RU = {
+      "января": "01",
+      "февраля": "02",
+      "марта": "03",
+      "апреля": "04",
+      "мая": "05",
+      "июня": "06",
+      "июля": "07",
+      "августа": "08",
+      "сентября": "09",
+      "октября": "10",
+      "ноября": "11",
+      "декабря": "12"
+    };
+
     // =========================================================================
-    // 2. СОСТОЯНИЕ ПРИЛОЖЕНИЯ
+    // 2. СОСТОЯНИЕ ПРИЛОЖЕНИЯ (единая структура с сервером Роли 1)
     // =========================================================================
     const appState = {
       profiles: [],
       currentShopId: "",
       useServerApi: false,
-      ordersByShop: {}
+      sessionsByShop: {}
     };
 
     function escapeHtml(value) {
@@ -210,46 +226,103 @@
         .replace(/'/g, "&#39;");
     }
 
-    function createInitialOrderState(profile) {
+    function createInitialSession(profile) {
       return {
         shopId: profile.shopId,
-        orderId: `ord_${profile.shopId}_${Date.now().toString().slice(-4)}`,
         messages: [
           {
             role: "assistant",
-            text: `Здравствуйте! Это «${profile.name}». Напишите, что нужно подготовить, к какой дате и какие есть пожелания.`
+            text: `Здравствуйте! Это «${profile.name}». Напишите, что нужно подготовить, к какой дате и во сколько.`
           }
         ],
         draft: {
-          items: [], // [{ itemId, quantity }]
-          deadline: null,
+          items: [], // [{ catalogId, quantity }]
+          dueDate: null, // "2026-12-07"
+          dueTime: null, // "14:00"
+          dueLabel: null, // "7 декабря"
+          dueAt: null, // "2026-12-07T14:00:00+03:00"
           requirements: ""
         },
-        versions: [],
-        activeVersionNumber: null,
-        confirmedPaidKopecks: 0,
-        isPaymentRequestInFlight: false
+        quote: null, // ответ POST /api/quote
+        order: null, // ответ POST /api/orders, /payment, /check
+        purchases: null, // ответ GET /api/purchases
+        pendingClarification: null, // { type: "item", catalogId } | { type: "confirm_order" }
+        isBusy: false,
+        // Локальное хранилище для автономного демо-режима
+        demoVersions: [],
+        demoPaidKopecks: 0,
+        demoActiveVersion: null
       };
     }
 
-    async function initProfiles() {
-      let loaded = null;
+    function getApiBaseUrl() {
+      const inputVal = document.getElementById("api-base-url").value.trim().replace(/\/$/, "");
+      if (inputVal) return inputVal;
+      if (window.location.protocol.startsWith("http")) {
+        return "";
+      }
+      return "http://127.0.0.1:8000";
+    }
+
+    async function apiRequest(method, path, body = null) {
+      const url = `${getApiBaseUrl()}${path}`;
+      const options = { method, headers: {} };
+      if (body !== null) {
+        options.headers["Content-Type"] = "application/json";
+        options.body = JSON.stringify(body);
+      }
+      const response = await fetch(url, options);
+      let data = null;
       try {
-        const res = await fetch("../role-2/profiles.json");
-        if (res.ok) {
-          const json = await res.json();
-          if (Array.isArray(json) && json.length > 0) {
-            loaded = json;
-          }
-        }
+        data = await response.json();
       } catch (_err) {
-        // При открытии через file:// используем точную встроенную копию profiles.json
+        // пустой или не-JSON ответ
+      }
+      if (!response.ok) {
+        const msg = data && data.error ? data.error : `Ошибка сервера (${response.status})`;
+        const err = new Error(msg);
+        err.status = response.status;
+        throw err;
+      }
+      return data;
+    }
+
+    async function initApp() {
+      let loadedProfiles = null;
+
+      // Если страница открыта через прокси/сервер, проверяем /api/profiles автоматически
+      if (window.location.protocol.startsWith("http")) {
+        try {
+          const data = await apiRequest("GET", "/api/profiles");
+          if (data && Array.isArray(data.profiles) && data.profiles.length > 0) {
+            loadedProfiles = data.profiles;
+            appState.useServerApi = true;
+            document.getElementById("toggle-api-mode").checked = true;
+            document.getElementById("api-base-url").classList.remove("hidden");
+          }
+        } catch (_err) {
+          // Сервер недоступен — остаёмся в демо-режиме
+        }
       }
 
-      appState.profiles = loaded || FALLBACK_PROFILES;
+      if (!loadedProfiles) {
+        try {
+          const res = await fetch("../role-2/profiles.json");
+          if (res.ok) {
+            const json = await res.json();
+            if (Array.isArray(json) && json.length > 0) {
+              loadedProfiles = json;
+            }
+          }
+        } catch (_err) {
+          // file:// fallback
+        }
+      }
+
+      appState.profiles = loadedProfiles || FALLBACK_PROFILES;
       appState.profiles.forEach((profile) => {
-        if (!appState.ordersByShop[profile.shopId]) {
-          appState.ordersByShop[profile.shopId] = createInitialOrderState(profile);
+        if (!appState.sessionsByShop[profile.shopId]) {
+          appState.sessionsByShop[profile.shopId] = createInitialSession(profile);
         }
       });
       appState.currentShopId = appState.profiles[0].shopId;
@@ -257,7 +330,7 @@
     }
 
     // =========================================================================
-    // 3. РАСЧЁТЫ В КОПЕЙКАХ И АГРЕГАЦИЯ СЫРЬЯ
+    // 3. УТИЛИТЫ ФОРМАТИРОВАНИЯ И ЛОКАЛЬНЫЙ РАСЧЁТ (1-в-1 с server/orders.py)
     // =========================================================================
     function formatRub(kopecks) {
       const value = Number.isFinite(kopecks) ? kopecks : 0;
@@ -273,87 +346,90 @@
       return appState.profiles.find((p) => p.shopId === appState.currentShopId) || appState.profiles[0];
     }
 
-    function getCurrentOrder() {
-      return appState.ordersByShop[appState.currentShopId];
+    function getCurrentSession() {
+      return appState.sessionsByShop[appState.currentShopId];
     }
 
-    function calculateDraftTotals(profile, draftItems) {
+    function buildDraftPayload(draft) {
+      return {
+        items: draft.items.map((i) => ({ catalogId: i.catalogId, quantity: i.quantity })),
+        dueAt: draft.dueAt,
+        requirements: draft.requirements || ""
+      };
+    }
+
+    function localQuote(profile, draft) {
+      const catalogMap = Object.fromEntries(profile.catalog.map((p) => [p.id, p]));
+      const qtyById = {};
+      for (const item of draft.items) {
+        qtyById[item.catalogId] = (qtyById[item.catalogId] || 0) + item.quantity;
+      }
+
+      const lines = [];
+      const materialsMap = new Map();
       let totalKopecks = 0;
-      const detailed = draftItems.map((entry) => {
-        const product = profile.catalog.find((item) => item.id === entry.itemId);
-        const unitPriceKopecks = product ? product.priceKopecks : 0;
-        const lineTotalKopecks = unitPriceKopecks * entry.quantity;
-        totalKopecks += lineTotalKopecks;
-        return {
-          itemId: entry.itemId,
-          name: product ? product.name : entry.itemId,
-          quantity: entry.quantity,
-          unitPriceKopecks,
-          lineTotalKopecks
-        };
-      });
-      const requiredPrepaymentKopecks = Math.round((totalKopecks * profile.prepaymentPercent) / 100);
-      return { detailed, totalKopecks, requiredPrepaymentKopecks };
-    }
 
-    function aggregateMaterials(profile, versionObj) {
-      if (!versionObj) return [];
-      const aggregated = new Map();
-      for (const entry of versionObj.items) {
-        const product = profile.catalog.find((item) => item.id === entry.itemId);
+      for (const catalogId of Object.keys(qtyById).sort()) {
+        const product = catalogMap[catalogId];
         if (!product) continue;
+        const quantity = qtyById[catalogId];
+        lines.push({
+          catalogId,
+          name: product.name,
+          quantity,
+          unitPriceKopecks: product.priceKopecks
+        });
+        totalKopecks += product.priceKopecks * quantity;
         for (const mat of product.materials) {
           const key = `${mat.name}__${mat.unit}`;
-          const current = aggregated.get(key) || { name: mat.name, quantity: 0, unit: mat.unit };
-          current.quantity += mat.quantity * entry.quantity;
-          aggregated.set(key, current);
+          const prev = materialsMap.get(key) || { name: mat.name, unit: mat.unit, quantity: 0 };
+          prev.quantity += mat.quantity * quantity;
+          materialsMap.set(key, prev);
         }
       }
-      return Array.from(aggregated.values());
+
+      const materials = Array.from(materialsMap.values()).sort((a, b) =>
+        `${a.name}${a.unit}`.localeCompare(`${b.name}${b.unit}`, "ru")
+      );
+      const requiredPrepaymentKopecks = Math.floor((totalKopecks * profile.prepaymentPercent + 99) / 100);
+
+      return {
+        items: lines,
+        dueAt: draft.dueAt,
+        dueDate: draft.dueDate,
+        requirements: (draft.requirements || "").trim(),
+        totalKopecks,
+        requiredPrepaymentKopecks,
+        materials
+      };
     }
 
-    function getLatestVersion(order) {
-      return order.versions.length > 0 ? order.versions[order.versions.length - 1] : null;
-    }
+    function isDraftEqualToOrderSnapshot(draft, order) {
+      if (!order || !order.snapshot) return false;
+      const snap = order.snapshot;
+      const normDraftItems = [...draft.items]
+        .map((i) => ({ catalogId: i.catalogId, quantity: i.quantity }))
+        .sort((a, b) => a.catalogId.localeCompare(b.catalogId));
+      const normSnapItems = [...snap.items]
+        .map((i) => ({ catalogId: i.catalogId, quantity: i.quantity }))
+        .sort((a, b) => a.catalogId.localeCompare(b.catalogId));
 
-    function getActiveVersion(order) {
-      if (!order.activeVersionNumber) return null;
-      return order.versions.find((v) => v.version === order.activeVersionNumber) || null;
-    }
-
-    function hasDraftChangesComparedToLatest(order, latest) {
-      if (order.draft.items.length === 0 || !order.draft.deadline) return false;
-      if (!latest) return true;
       return (
-        JSON.stringify(latest.items) !== JSON.stringify(order.draft.items) ||
-        latest.deadline !== order.draft.deadline ||
-        latest.requirements !== order.draft.requirements
+        JSON.stringify(normDraftItems) === JSON.stringify(normSnapItems) &&
+        snap.dueDate === draft.dueDate &&
+        (snap.requirements || "").trim() === (draft.requirements || "").trim()
       );
     }
 
-    // =========================================================================
-    // 4. АДАПТЕР СЕРВЕРА API И ДЕМО-ПАРСЕР
-    // =========================================================================
-    function getApiBaseUrl() {
-      return document.getElementById("api-base-url").value.trim().replace(/\/$/, "");
+    function hasUnapprovedChanges(session) {
+      if (session.draft.items.length === 0 || !session.draft.dueAt) return false;
+      if (!session.order) return true;
+      return !isDraftEqualToOrderSnapshot(session.draft, session.order);
     }
 
-    async function callServerOrDemo(endpoint, payload, demoHandler) {
-      if (!appState.useServerApi) {
-        return demoHandler(payload);
-      }
-      const response = await fetch(`${getApiBaseUrl()}${endpoint}`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload)
-      });
-      if (!response.ok) {
-        const errorText = await response.text();
-        throw new Error(`Ошибка сервера (${response.status}): ${errorText}`);
-      }
-      return response.json();
-    }
-
+    // =========================================================================
+    // 4. РАЗБОР СООБЩЕНИЯ КЛИЕНТА (диалог Роли 2)
+    // =========================================================================
     function appendRequirement(existing, addition) {
       if (!addition) return existing;
       if (!existing) return addition;
@@ -361,87 +437,92 @@
       return `${existing}; ${addition}`;
     }
 
-    function parseMessageLocally(text, order, profile) {
-      const lower = text.toLowerCase();
-      const nextDraft = {
-        items: order.draft.items.map((item) => ({ ...item })),
-        deadline: order.draft.deadline,
-        requirements: order.draft.requirements
-      };
-
-      const addItemOnce = (itemId) => {
-        if (!nextDraft.items.some((item) => item.itemId === itemId)) {
-          nextDraft.items.push({ itemId, quantity: 1 });
-        }
-      };
-
-      // Сопоставление с каталогом активного профиля
-      for (const product of profile.catalog) {
-        if (product.id === "berry-cake" && (lower.includes("торт") || lower.includes("20 порц"))) {
-          addItemOnce("berry-cake");
-        } else if (product.id === "extra-tier" && lower.includes("ярус")) {
-          addItemOnce("extra-tier");
-        } else if (product.id === "white-rose-bouquet" && (lower.includes("букет") || lower.includes("роз"))) {
-          addItemOnce("white-rose-bouquet");
-        } else if (lower.includes(product.name.toLowerCase())) {
-          addItemOnce(product.id);
-        }
-      }
-
-      // Извлечение срока
-      const dateMatch = text.match(
-        /(\d{1,2}\s+(?:декабря|января|февраля|марта|апреля|мая|июня|июля|августа|сентября|октября|ноября)(?:\s+к\s+\d{1,2}:\d{2})?|\d{2}\.\d{2}(?:\.\d{4})?(?:\s+\d{1,2}:\d{2})?|завтра(?:\s+к\s+\d{1,2}:\d{2})?)/i
+    function isAffirmative(text) {
+      return /^(да|подтверждаю|ок|согласен|согласна|подойдёт|подойдет|да,\s*такой\s*подойд[её]т|добавляйте|выставляйте)[.!,\s]*$/i.test(
+        text.trim()
       );
-      if (dateMatch) {
-        nextDraft.deadline = dateMatch[0];
-      }
+    }
 
-      // Извлечение пожеланий / требований
-      if (lower.includes("без орех")) {
-        nextDraft.requirements = appendRequirement(nextDraft.requirements, "без орехов");
-      }
-      if (lower.includes("крафтов")) {
-        nextDraft.requirements = appendRequirement(nextDraft.requirements, "в крафтовой упаковке");
-      }
-      const noteMatch = text.match(/(?:пожелание:|подпишите[^«"]*«[^»]+»|надпись[^.,;]+)/i);
-      if (noteMatch) {
-        nextDraft.requirements = appendRequirement(nextDraft.requirements, noteMatch[0].trim());
-      }
-
-      // Проверка полноты черновика
-      if (nextDraft.items.length === 0) {
-        const availableNames = profile.catalog.map((c) => `«${c.name}»`).join(", ");
+    function extractDateInfo(text) {
+      const ruMatch = text.match(
+        /(\d{1,2})\s+(января|февраля|марта|апреля|мая|июня|июля|августа|сентября|октября|ноября|декабря)/i
+      );
+      if (ruMatch) {
+        const day = ruMatch[1].padStart(2, "0");
+        const month = MONTHS_RU[ruMatch[2].toLowerCase()];
         return {
-          draft: nextDraft,
-          reply: `Не нашёл позицию в каталоге. Доступно сейчас: ${availableNames}. Уточните, пожалуйста, что добавить в заказ?`
+          dueDate: `2026-${month}-${day}`,
+          dueLabel: `${Number(ruMatch[1])} ${ruMatch[2].toLowerCase()}`
         };
       }
+      const isoMatch = text.match(/(\d{4}-\d{2}-\d{2})/);
+      if (isoMatch) {
+        return { dueDate: isoMatch[1], dueLabel: isoMatch[1] };
+      }
+      const dotMatch = text.match(/(\d{1,2})\.(\d{1,2})(?:\.(\d{4}))?/);
+      if (dotMatch) {
+        const day = dotMatch[1].padStart(2, "0");
+        const month = dotMatch[2].padStart(2, "0");
+        const year = dotMatch[3] || "2026";
+        return { dueDate: `${year}-${month}-${day}`, dueLabel: `${day}.${month}.${year}` };
+      }
+      if (/завтра/i.test(text)) {
+        return { dueDate: "2026-12-06", dueLabel: "6 декабря" };
+      }
+      return null;
+    }
 
-      if (!nextDraft.deadline) {
-        return {
-          draft: nextDraft,
-          reply: "Позицию записал! Подскажите, пожалуйста, на какую дату и время нужен заказ?"
-        };
+    function extractTimeInfo(text) {
+      const match = text.match(/(?:в|к)\s*(\d{1,2}):(\d{2})|(\d{1,2}):(\d{2})/i);
+      if (!match) return null;
+      const hours = (match[1] || match[3]).padStart(2, "0");
+      const minutes = match[2] || match[4];
+      return `${hours}:${minutes}`;
+    }
+
+    async function fetchQuote(profile, draft) {
+      if (appState.useServerApi) {
+        return apiRequest("POST", "/api/quote", {
+          shopId: profile.shopId,
+          draft: buildDraftPayload(draft)
+        });
+      }
+      return localQuote(profile, draft);
+    }
+
+    async function refreshPurchases(session) {
+      const profile = getCurrentProfile();
+      const targetDate =
+        (session.order && session.order.activeSnapshot && session.order.activeSnapshot.dueDate) ||
+        (session.order && session.order.snapshot && session.order.snapshot.dueDate) ||
+        session.draft.dueDate;
+
+      if (!targetDate) {
+        session.purchases = null;
+        return;
       }
 
-      const calc = calculateDraftTotals(profile, nextDraft.items);
-      const amountDueKopecks = Math.max(0, calc.requiredPrepaymentKopecks - order.confirmedPaidKopecks);
-      const isModification = order.versions.length > 0;
-
-      let reply = "";
-      if (!isModification) {
-        reply = `Итог по заказу: ${formatRub(calc.totalKopecks)}. Предоплата (${profile.prepaymentPercent}%): ${formatRub(calc.requiredPrepaymentKopecks)}. Срок: ${nextDraft.deadline}. Если всё верно — нажмите «Согласовать версию» справа.`;
-      } else if (amountDueKopecks === 0) {
-        reply = `Обновлённый итог: ${formatRub(calc.totalKopecks)}. Накопленная оплата (${formatRub(order.confirmedPaidKopecks)}) уже покрывает предоплату — доплата 0 ₽. Нажмите «Согласовать версию», чтобы сразу обновить активную версию.`;
+      if (appState.useServerApi) {
+        try {
+          session.purchases = await apiRequest(
+            "GET",
+            `/api/purchases?shopId=${encodeURIComponent(profile.shopId)}&date=${encodeURIComponent(targetDate)}`
+          );
+        } catch (_err) {
+          // Отобразим activeSnapshot при временной недоступности
+        }
       } else {
-        reply = `Новый итог: ${formatRub(calc.totalKopecks)}. Требуемая предоплата: ${formatRub(calc.requiredPrepaymentKopecks)}, уже оплачено: ${formatRub(order.confirmedPaidKopecks)}, к доплате: ${formatRub(amountDueKopecks)}. Нажмите «Согласовать версию» справа.`;
+        const activeSnap = session.order ? session.order.activeSnapshot : null;
+        session.purchases = {
+          shopId: profile.shopId,
+          date: targetDate,
+          materials: activeSnap ? activeSnap.materials : []
+        };
       }
-
-      return { draft: nextDraft, reply };
     }
 
     // =========================================================================
-    // 5. ДЕЙСТВИЯ ПОЛЬЗОВАТЕЛЯ
+    // 5. ОБРАБОТКА ДИАЛОГА И ВЫЗОВЫ КОНТРАКТА СЕРВЕРА
     // =========================================================================
     async function handleChatSubmit(event) {
       event.preventDefault();
@@ -449,30 +530,187 @@
       const text = input.value.trim();
       if (!text) return;
 
-      const order = getCurrentOrder();
+      const session = getCurrentSession();
       const profile = getCurrentProfile();
 
-      order.messages.push({ role: "user", text });
+      session.messages.push({ role: "user", text });
       input.value = "";
       render();
 
-      try {
-        const result = await callServerOrDemo(
-          "/api/chat/message",
-          {
-            shopId: profile.shopId,
-            orderId: order.orderId,
-            message: text,
-            draft: order.draft
-          },
-          () => parseMessageLocally(text, order, profile)
-        );
+      const lower = text.toLowerCase();
+      const nextDraft = {
+        items: session.draft.items.map((i) => ({ ...i })),
+        dueDate: session.draft.dueDate,
+        dueTime: session.draft.dueTime,
+        dueLabel: session.draft.dueLabel,
+        dueAt: session.draft.dueAt,
+        requirements: session.draft.requirements
+      };
 
-        order.draft = result.draft;
-        order.messages.push({ role: "assistant", text: result.reply });
-      } catch (err) {
-        order.messages.push({ role: "assistant", text: `⚠️ ${err.message}` });
+      const addItemOnce = (catalogId) => {
+        if (!nextDraft.items.some((i) => i.catalogId === catalogId)) {
+          nextDraft.items.push({ catalogId, quantity: 1 });
+        }
+      };
+
+      // 1. Обработка подтверждений ("Да", "Да, такой подойдёт")
+      if (isAffirmative(text) && session.pendingClarification) {
+        const clarification = session.pendingClarification;
+        session.pendingClarification = null;
+
+        if (clarification.type === "item") {
+          addItemOnce(clarification.catalogId);
+          session.draft = nextDraft;
+          if (nextDraft.dueDate && nextDraft.dueTime) {
+            nextDraft.dueAt = `${nextDraft.dueDate}T${nextDraft.dueTime}:00+03:00`;
+            try {
+              session.quote = await fetchQuote(profile, nextDraft);
+              const names = session.quote.items.map((i) => i.name).join(" + ");
+              const reqPart = nextDraft.requirements ? `, ${nextDraft.requirements}` : "";
+              session.messages.push({
+                role: "assistant",
+                text: `${names}${reqPart}, ${nextDraft.dueLabel || nextDraft.dueDate} в ${nextDraft.dueTime}. Предоплата ${profile.prepaymentPercent}%, ${formatRub(session.quote.requiredPrepaymentKopecks)}. Выставляю счёт.`
+              });
+              render();
+              const approved = await approveDraftAsVersion(true);
+              if (approved && session.order && session.order.dueKopecks > 0) {
+                await createPaymentLink(false, true);
+              }
+              return;
+            } catch (err) {
+              session.messages.push({ role: "assistant", text: `⚠️ ${err.message}` });
+              render();
+              return;
+            }
+          }
+        } else if (clarification.type === "confirm_order") {
+          session.messages.push({
+            role: "assistant",
+            text: "Заказ подтверждён! Сохраняю версию на сервере и запрашиваю счёт через MCP ЮKassa."
+          });
+          render();
+          const approved = await approveDraftAsVersion(true);
+          if (approved && session.order && session.order.dueKopecks > 0) {
+            await createPaymentLink(false, true);
+          }
+          return;
+        }
       }
+
+      // 2. Извлечение даты, времени и требований
+      const dateInfo = extractDateInfo(text);
+      if (dateInfo) {
+        nextDraft.dueDate = dateInfo.dueDate;
+        nextDraft.dueLabel = dateInfo.dueLabel;
+      }
+
+      const timeInfo = extractTimeInfo(text);
+      if (timeInfo) {
+        nextDraft.dueTime = timeInfo;
+      }
+
+      if (nextDraft.dueDate && nextDraft.dueTime) {
+        nextDraft.dueAt = `${nextDraft.dueDate}T${nextDraft.dueTime}:00+03:00`;
+      }
+
+      if (lower.includes("самовывоз") || lower.includes("заберу сам")) {
+        nextDraft.requirements = appendRequirement(nextDraft.requirements, "Самовывоз");
+      }
+      if (lower.includes("без орех")) {
+        nextDraft.requirements = appendRequirement(nextDraft.requirements, "Без орехов");
+      }
+
+      // 3. Сопоставление с каталогом
+      for (const product of profile.catalog) {
+        if (product.id === "berry-cake" && (lower.includes("торт") || lower.includes("20 порц"))) {
+          addItemOnce("berry-cake");
+        } else if (product.id === "extra-tier" && lower.includes("ярус")) {
+          addItemOnce("extra-tier");
+        } else if (product.id === "white-rose-bouquet" && (lower.includes("букет") || lower.includes("роз"))) {
+          if (lower.includes("15")) {
+            addItemOnce("white-rose-bouquet");
+          } else if (!nextDraft.items.some((i) => i.catalogId === "white-rose-bouquet")) {
+            session.draft = nextDraft;
+            session.pendingClarification = { type: "item", catalogId: "white-rose-bouquet" };
+            session.messages.push({
+              role: "assistant",
+              text: `Подойдёт ${product.name.toLowerCase()} за ${formatRub(product.priceKopecks)}?`
+            });
+            render();
+            return;
+          }
+        } else if (lower.includes(product.name.toLowerCase())) {
+          addItemOnce(product.id);
+        }
+      }
+
+      session.draft = nextDraft;
+
+      // 4. Уточнение недостающих полей
+      if (nextDraft.items.length === 0) {
+        const available = profile.catalog.map((c) => `«${c.name}»`).join(", ");
+        session.messages.push({
+          role: "assistant",
+          text: `Не нашёл позицию в каталоге. Доступно сейчас: ${available}. Уточните, пожалуйста, что добавить?`
+        });
+        render();
+        return;
+      }
+
+      const previewCalc = localQuote(profile, nextDraft);
+      const itemNames = previewCalc.items.map((i) => i.name).join(" + ");
+
+      if (!nextDraft.dueDate) {
+        session.messages.push({
+          role: "assistant",
+          text: `${itemNames} стоит ${formatRub(previewCalc.totalKopecks)}. На какую дату нужен заказ?`
+        });
+        render();
+        return;
+      }
+
+      if (!nextDraft.dueTime) {
+        session.messages.push({
+          role: "assistant",
+          text: `${itemNames} стоит ${formatRub(previewCalc.totalKopecks)}. Во сколько планируете забрать?`
+        });
+        render();
+        return;
+      }
+
+      // 5. Все поля есть — запрашиваем точный расчёт (/api/quote)
+      try {
+        session.quote = await fetchQuote(profile, nextDraft);
+      } catch (err) {
+        session.messages.push({ role: "assistant", text: `⚠️ ${err.message}` });
+        render();
+        return;
+      }
+
+      const paidKopecks = session.order ? session.order.paidKopecks : 0;
+      const dueKopecks = Math.max(0, session.quote.requiredPrepaymentKopecks - paidKopecks);
+      const isModification = Boolean(session.order);
+
+      session.pendingClarification = { type: "confirm_order" };
+
+      if (!isModification) {
+        const reqText = nextDraft.requirements ? `${nextDraft.requirements.toLowerCase()} ` : "";
+        session.messages.push({
+          role: "assistant",
+          text: `${itemNames}, ${reqText}${nextDraft.dueLabel || nextDraft.dueDate} в ${nextDraft.dueTime}. Предоплата ${formatRub(session.quote.requiredPrepaymentKopecks)}. Подтверждаете заказ?`
+        });
+      } else if (dueKopecks === 0) {
+        session.messages.push({
+          role: "assistant",
+          text: `Новый итог ${formatRub(session.quote.totalKopecks)}. Накопленная оплата (${formatRub(paidKopecks)}) уже покрывает предоплату — доплата 0 ₽. Подтверждаете изменение?`
+        });
+      } else {
+        session.messages.push({
+          role: "assistant",
+          text: `Новый итог ${formatRub(session.quote.totalKopecks)}. Предоплата по обновлённому заказу ${formatRub(session.quote.requiredPrepaymentKopecks)}, из них уже оплачено ${formatRub(paidKopecks)}. Доплата ${formatRub(dueKopecks)}. Добавить позицию?`
+        });
+      }
+
       render();
     }
 
@@ -481,249 +719,353 @@
       const prompts = QUICK_PROMPTS_BY_SHOP[profile.shopId] || [];
       const text = prompts[index];
       if (!text) return;
-      const input = document.getElementById("chat-input");
-      input.value = text;
+      document.getElementById("chat-input").value = text;
       handleChatSubmit({ preventDefault: () => {} });
     }
 
-    async function approveDraftAsVersion() {
-      const order = getCurrentOrder();
+    async function approveDraftAsVersion(silentChat = false) {
+      const session = getCurrentSession();
       const profile = getCurrentProfile();
+      if (session.draft.items.length === 0 || !session.draft.dueAt) return false;
 
-      if (order.draft.items.length === 0 || !order.draft.deadline) return;
+      session.isBusy = true;
+      render();
 
       try {
-        const versionData = await callServerOrDemo(
-          `/api/orders/${encodeURIComponent(order.orderId)}/versions`,
-          {
+        if (appState.useServerApi) {
+          const payload = {
             shopId: profile.shopId,
-            draft: order.draft
-          },
-          () => {
-            const calc = calculateDraftTotals(profile, order.draft.items);
-            const nextVersion = order.versions.length + 1;
-            const amountDueKopecks = Math.max(0, calc.requiredPrepaymentKopecks - order.confirmedPaidKopecks);
-            const status =
-              amountDueKopecks === 0
-                ? "confirmed"
-                : order.confirmedPaidKopecks === 0
-                  ? "awaiting_prepayment"
-                  : "awaiting_surcharge";
-
-            return {
-              version: nextVersion,
-              items: order.draft.items.map((i) => ({ ...i })),
-              deadline: order.draft.deadline,
-              requirements: order.draft.requirements,
-              totalKopecks: calc.totalKopecks,
-              requiredPrepaymentKopecks: calc.requiredPrepaymentKopecks,
-              amountDueKopecks,
-              status,
-              payment: null
-            };
+            draft: buildDraftPayload(session.draft)
+          };
+          if (session.order) {
+            payload.orderId = session.order.orderId;
+            payload.expectedVersion = session.order.version;
           }
-        );
-
-        order.versions.push(versionData);
-        if (versionData.status === "confirmed") {
-          order.activeVersionNumber = versionData.version;
-          order.messages.push({
-            role: "assistant",
-            text: `✅ Версия v${versionData.version} согласована и активирована без доплаты (накопленная оплата покрывает предоплату). Закупка обновлена.`
-          });
+          session.order = await apiRequest("POST", "/api/orders", payload);
+          await refreshPurchases(session);
         } else {
-          order.messages.push({
+          // Автономный демо-режим повторяет логику server/orders.py
+          const snapshot = localQuote(profile, session.draft);
+          const nextNum = session.demoVersions.length + 1;
+          const versionObj = { number: nextNum, snapshot, payment: null };
+          session.demoVersions.push(versionObj);
+          const paid = session.demoPaidKopecks;
+          if (paid >= snapshot.requiredPrepaymentKopecks) {
+            session.demoActiveVersion = nextNum;
+          }
+          const due = Math.max(0, snapshot.requiredPrepaymentKopecks - paid);
+          const activeSnap = session.demoActiveVersion
+            ? session.demoVersions[session.demoActiveVersion - 1].snapshot
+            : null;
+          const state =
+            session.demoActiveVersion === nextNum
+              ? "active"
+              : session.demoActiveVersion === null
+                ? "awaiting_prepayment"
+                : "awaiting_additional_payment";
+
+          session.order = {
+            orderId: session.order ? session.order.orderId : `demo${Date.now().toString(16).padEnd(28, "0").slice(0, 28)}`,
+            shopId: profile.shopId,
+            version: nextNum,
+            activeVersion: session.demoActiveVersion,
+            snapshot,
+            activeSnapshot: activeSnap,
+            paidKopecks: paid,
+            dueKopecks: due,
+            state,
+            payment: null
+          };
+          await refreshPurchases(session);
+        }
+
+        session.pendingClarification = null;
+
+        if (session.order.state === "active") {
+          session.messages.push({
             role: "assistant",
-            text: `📄 Версия v${versionData.version} зафиксирована. К оплате: ${formatRub(versionData.amountDueKopecks)}. Создайте ссылку ЮKassa в панели справа.`
+            text: `✅ Версия v${session.order.version} согласована и активирована без доплаты. Закупка обновлена.`
+          });
+        } else if (!silentChat) {
+          session.messages.push({
+            role: "assistant",
+            text: `📄 Версия v${session.order.version} сохранена. К оплате: ${formatRub(session.order.dueKopecks)}.`
           });
         }
+        return true;
       } catch (err) {
-        order.messages.push({ role: "assistant", text: `⚠️ ${err.message}` });
+        session.messages.push({ role: "assistant", text: `⚠️ ${err.message}` });
+        if (err.status === 409 && session.order && appState.useServerApi) {
+          await syncOrderFromServer();
+        }
+        return false;
+      } finally {
+        session.isBusy = false;
+        render();
       }
-      render();
     }
 
-    async function createPaymentLink(simulateTimeout = false) {
-      const order = getCurrentOrder();
-      const latest = getLatestVersion(order);
-      if (!latest || latest.amountDueKopecks <= 0) return;
-
-      // Защита от параллельных кликов и повторного создания
-      if (order.isPaymentRequestInFlight) return;
-      if (latest.payment && latest.payment.confirmationUrl && latest.status !== "needs_verification") {
+    async function syncOrderFromServer() {
+      const session = getCurrentSession();
+      if (!appState.useServerApi || !session.order) return;
+      try {
+        session.order = await apiRequest("GET", `/api/orders/${encodeURIComponent(session.order.orderId)}`);
+        await refreshPurchases(session);
         render();
-        return;
+      } catch (_err) {
+        // игнорируем при ручном обновлении
       }
+    }
 
-      order.isPaymentRequestInFlight = true;
+    async function createPaymentLink(simulateTimeout = false, silentOnReuse = false) {
+      const session = getCurrentSession();
+      const order = session.order;
+      if (!order || order.dueKopecks <= 0 || session.isBusy) return;
+
+      const hadPaymentUrl = Boolean(order.payment && order.payment.url);
+      session.isBusy = true;
       render();
 
       try {
-        const paymentResult = await callServerOrDemo(
-          `/api/orders/${encodeURIComponent(order.orderId)}/versions/${latest.version}/payment`,
-          { idempotencyKey: `${order.orderId}_v${latest.version}` },
-          () => {
-            if (simulateTimeout) {
-              return {
-                status: "needs_verification",
-                paymentId: null,
-                confirmationUrl: null,
-                reason: "Таймаут при создании платежа. Сначала сверьте операцию через get_payment."
-              };
+        if (appState.useServerApi) {
+          const result = await apiRequest(
+            "POST",
+            `/api/orders/${encodeURIComponent(order.orderId)}/versions/${order.version}/payment`
+          );
+          session.order = result.order;
+          await refreshPurchases(session);
+          if (hadPaymentUrl && !silentOnReuse && result.payment && result.payment.paymentId) {
+            session.messages.push({
+              role: "assistant",
+              text: `🔁 Повторный запрос счёта для v${order.version}: сервер вернул тот же ID (${result.payment.paymentId}) и ту же ссылку.`
+            });
+          }
+        } else {
+          // Демо-режим
+          const currentVer = session.demoVersions[order.version - 1];
+          if (currentVer.payment && currentVer.payment.url && currentVer.payment.status !== "review") {
+            if (!silentOnReuse) {
+              session.messages.push({
+                role: "assistant",
+                text: `🔁 Повторный запрос счёта для v${order.version}: возвращён тот же ID (${currentVer.payment.paymentId}) и та же ссылка.`
+              });
             }
-            const paymentId = `2e9a${order.orderId.slice(-4)}-${latest.version}000-5000-8000-00000000000${latest.version}`;
-            return {
-              status: "pending",
-              paymentId,
-              amountKopecks: latest.amountDueKopecks,
+          } else if (simulateTimeout) {
+            currentVer.payment = {
+              paymentId: null,
+              url: null,
+              amountKopecks: order.dueKopecks,
               currency: "RUB",
-              confirmationUrl: `https://yoomoney.ru/checkout/payments/v2/contract?orderId=${paymentId}`,
+              status: "review",
               demoPaid: false
             };
+            session.order.state = "review";
+            session.order.payment = currentVer.payment;
+          } else {
+            const paymentId = `2e9a${order.orderId.slice(-4)}-${order.version}000-5000-8000-00000000000${order.version}`;
+            currentVer.payment = {
+              paymentId,
+              url: `https://yoomoney.ru/checkout/payments/v2/contract?orderId=${paymentId}`,
+              amountKopecks: order.dueKopecks,
+              currency: "RUB",
+              status: "pending",
+              demoPaid: false
+            };
+            session.order.payment = currentVer.payment;
           }
-        );
-
-        latest.payment = paymentResult;
-        if (paymentResult.status === "needs_verification") {
-          latest.status = "needs_verification";
         }
       } catch (err) {
-        latest.status = "needs_verification";
-        latest.payment = {
-          status: "needs_verification",
-          reason: err.message
-        };
+        session.messages.push({ role: "assistant", text: `⚠️ ${err.message}` });
       } finally {
-        order.isPaymentRequestInFlight = false;
+        session.isBusy = false;
         render();
       }
     }
 
     function simulateCustomerPaidInYookassa() {
-      const order = getCurrentOrder();
-      const latest = getLatestVersion(order);
-      if (!latest || !latest.payment) return;
-      latest.payment.demoPaid = true;
-      order.messages.push({
+      const session = getCurrentSession();
+      if (!session.order || !session.order.payment) return;
+      session.order.payment.demoPaid = true;
+      session.messages.push({
         role: "assistant",
-        text: `💳 [Демо] Клиент оплатил ${formatRub(latest.amountDueKopecks)} в тестовой ЮKassa. Нажмите «Проверить оплату (get_payment)».`
+        text: `💳 [Демо] Клиент оплатил ${formatRub(session.order.payment.amountKopecks)} в тестовой ЮKassa. Нажмите «Проверить оплату (get_payment)».`
       });
       render();
     }
 
     async function checkPaymentStatus() {
-      const order = getCurrentOrder();
-      const latest = getLatestVersion(order);
-      if (!latest || !latest.payment) return;
+      const session = getCurrentSession();
+      const order = session.order;
+      if (!order || session.isBusy) return;
+
+      const prevPaid = order.paidKopecks;
+      const prevActive = order.activeVersion;
+      session.isBusy = true;
+      render();
 
       try {
-        const result = await callServerOrDemo(
-          `/api/orders/${encodeURIComponent(order.orderId)}/versions/${latest.version}/payment/check`,
-          { paymentId: latest.payment.paymentId },
-          () => {
-            if (latest.status === "needs_verification") {
-              return {
-                verified: false,
-                status: "needs_verification",
-                message: "Операция не найдена автоматически. Требуется ручная сверка до повторного создания платежа."
-              };
-            }
-            if (!latest.payment.demoPaid) {
-              return {
-                verified: false,
-                status: "pending",
-                message: "Платёж ещё не оплачен клиентом (статус pending)."
-              };
-            }
-            return {
-              verified: true,
-              status: "succeeded",
-              amountKopecks: latest.payment.amountKopecks,
-              currency: "RUB"
-            };
-          }
-        );
+        if (appState.useServerApi) {
+          const result = await apiRequest(
+            "POST",
+            `/api/orders/${encodeURIComponent(order.orderId)}/versions/${order.version}/check`
+          );
+          session.order = result.order;
+          await refreshPurchases(session);
 
-        if (result.verified && result.status === "succeeded" && result.currency === "RUB") {
-          if (latest.status !== "confirmed") {
-            order.confirmedPaidKopecks += result.amountKopecks;
-            latest.status = "confirmed";
-            latest.amountDueKopecks = 0;
-            latest.payment.status = "succeeded";
-            order.activeVersionNumber = latest.version;
-            order.messages.push({
+          if (session.order.paidKopecks > prevPaid || session.order.activeVersion !== prevActive) {
+            session.messages.push({
               role: "assistant",
-              text: `✅ Платёж ${latest.payment.paymentId} подтверждён через get_payment (${formatRub(result.amountKopecks)}). Активная закупка обновлена до v${latest.version}!`
+              text: `✅ Оплата подтверждена через MCP ЮKassa! Активная версия: v${session.order.activeVersion}. Оплачено всего: ${formatRub(session.order.paidKopecks)}. Закупка обновлена.`
             });
-          } else {
-            order.messages.push({
+          } else if (session.order.state === "active") {
+            session.messages.push({
               role: "assistant",
               text: "ℹ️ Повторная проверка: платёж уже учтён ранее, оплаченная сумма и закупка не изменились."
             });
+          } else if (session.order.state === "review") {
+            session.messages.push({
+              role: "assistant",
+              text: "⏳ Сверка выполнена: платёж пока не найден (статус review). Проверьте позже."
+            });
+          } else if (session.order.state === "canceled") {
+            session.messages.push({
+              role: "assistant",
+              text: "❌ ЮKassa отменила платёж. Можно согласовать новую версию и выставить новый счёт."
+            });
+          } else {
+            session.messages.push({
+              role: "assistant",
+              text: `⏳ Статус платежа в ЮKassa: ${session.order.payment ? session.order.payment.status : "ожидание"}. Закупка не изменена.`
+            });
           }
         } else {
-          order.messages.push({
-            role: "assistant",
-            text: `⏳ Проверка статуса: ${result.message || "ожидается подтверждение оплаты."}`
-          });
+          // Демо-режим
+          const pay = order.payment;
+          if (!pay) return;
+          if (order.state === "review") {
+            session.messages.push({
+              role: "assistant",
+              text: "⏳ [Демо] Операция в статусе review: требуется сверка до повторного создания платежа."
+            });
+          } else if (!pay.demoPaid) {
+            session.messages.push({
+              role: "assistant",
+              text: "⏳ [Демо] Платёж ещё не оплачен клиентом (статус pending)."
+            });
+          } else if (pay.status === "succeeded") {
+            session.messages.push({
+              role: "assistant",
+              text: "ℹ️ Повторная проверка: платёж уже учтён ранее, оплаченная сумма и закупка не изменились."
+            });
+          } else {
+            pay.status = "succeeded";
+            session.demoPaidKopecks += pay.amountKopecks;
+            session.demoActiveVersion = order.version;
+            session.order.paidKopecks = session.demoPaidKopecks;
+            session.order.dueKopecks = Math.max(
+              0,
+              order.snapshot.requiredPrepaymentKopecks - session.demoPaidKopecks
+            );
+            session.order.activeVersion = order.version;
+            session.order.activeSnapshot = order.snapshot;
+            session.order.state = "active";
+            await refreshPurchases(session);
+            session.messages.push({
+              role: "assistant",
+              text: `✅ Платёж ${pay.paymentId} подтверждён (${formatRub(pay.amountKopecks)}). Активная закупка обновлена до v${order.version}!`
+            });
+          }
         }
       } catch (err) {
-        order.messages.push({ role: "assistant", text: `⚠️ ${err.message}` });
+        session.messages.push({ role: "assistant", text: `⚠️ ${err.message}` });
+      } finally {
+        session.isBusy = false;
+        render();
       }
-      render();
     }
 
     function switchSeller(shopId) {
-      if (!appState.ordersByShop[shopId]) return;
+      if (!appState.sessionsByShop[shopId]) return;
       appState.currentShopId = shopId;
       render();
     }
 
-    function toggleApiMode() {
+    async function toggleApiMode() {
       appState.useServerApi = document.getElementById("toggle-api-mode").checked;
       document.getElementById("api-base-url").classList.toggle("hidden", !appState.useServerApi);
+      if (appState.useServerApi) {
+        try {
+          const data = await apiRequest("GET", "/api/profiles");
+          if (data && Array.isArray(data.profiles) && data.profiles.length > 0) {
+            appState.profiles = data.profiles;
+            appState.profiles.forEach((p) => {
+              if (!appState.sessionsByShop[p.shopId]) {
+                appState.sessionsByShop[p.shopId] = createInitialSession(p);
+              }
+            });
+          }
+        } catch (err) {
+          const session = getCurrentSession();
+          session.messages.push({
+            role: "assistant",
+            text: `⚠️ Не удалось подключиться к серверу API (${err.message}). Проверьте, запущен ли python -m server и настроен ли прокси.`
+          });
+        }
+      }
       render();
     }
 
     function resetCurrentSellerOrder() {
       const profile = getCurrentProfile();
-      appState.ordersByShop[profile.shopId] = createInitialOrderState(profile);
+      appState.sessionsByShop[profile.shopId] = createInitialSession(profile);
       render();
     }
 
     // =========================================================================
     // 6. РЕНДЕРИНГ ИНТЕРФЕЙСА
     // =========================================================================
-    function getStatusMeta(status) {
-      switch (status) {
+    function getStatusMeta(state) {
+      switch (state) {
         case "awaiting_prepayment":
           return {
             label: "Ожидание предоплаты",
             desc: "Закупка пока пуста — сырьё добавится после подтверждения предоплаты.",
             badgeClass: "bg-amber-100 text-amber-800 border-amber-200"
           };
-        case "awaiting_surcharge":
+        case "awaiting_additional_payment":
           return {
             label: "Ожидание доплаты",
             desc: "Пока доплата не подтверждена, в закупке остаётся исходная активная версия.",
             badgeClass: "bg-orange-100 text-orange-800 border-orange-200"
           };
-        case "confirmed":
+        case "creating":
           return {
-            label: "Подтверждён",
-            desc: "Оплата покрывает предоплату. Версия активна и учтена в закупке.",
-            badgeClass: "bg-emerald-100 text-emerald-800 border-emerald-200"
+            label: "Создание счёта",
+            desc: "Запрос в MCP ЮKassa начат. При задержке нажмите «Проверить оплату».",
+            badgeClass: "bg-sky-100 text-sky-800 border-sky-200"
           };
-        case "needs_verification":
+        case "review":
           return {
             label: "Требуется проверка",
-            desc: "Неопределённый результат создания платежа. Сверьте операцию до повторного вызова.",
+            desc: "Неопределённый результат создания платежа. Сверьте операцию через /check до нового вызова.",
             badgeClass: "bg-rose-100 text-rose-800 border-rose-200"
+          };
+        case "canceled":
+          return {
+            label: "Платёж отменён",
+            desc: "ЮKassa отменила платёж. Закупка не изменена.",
+            badgeClass: "bg-slate-200 text-slate-800 border-slate-300"
+          };
+        case "active":
+          return {
+            label: "Подтверждён (активен)",
+            desc: "Предоплата покрыта. Версия активна и учтена в закупке.",
+            badgeClass: "bg-emerald-100 text-emerald-800 border-emerald-200"
           };
         default:
           return {
             label: "Черновик",
-            desc: "Согласуйте состав и срок в диалоге, затем зафиксируйте версию.",
+            desc: "Согласуйте состав и срок в диалоге, затем подтвердите заказ.",
             badgeClass: "bg-slate-100 text-slate-700 border-slate-200"
           };
       }
@@ -731,15 +1073,14 @@
 
     function render() {
       const profile = getCurrentProfile();
-      const order = getCurrentOrder();
-      if (!profile || !order) return;
+      const session = getCurrentSession();
+      if (!profile || !session) return;
 
-      const latest = getLatestVersion(order);
-      const active = getActiveVersion(order);
+      const order = session.order;
+      const unapproved = hasUnapprovedChanges(session);
 
-      // Seller Switcher Tabs (dynamic for any number of profiles)
-      const sellerTabs = document.getElementById("seller-tabs");
-      sellerTabs.innerHTML = appState.profiles
+      // Seller Switcher Tabs
+      document.getElementById("seller-tabs").innerHTML = appState.profiles
         .map((p) => {
           const isActive = p.shopId === appState.currentShopId;
           const icon = p.shopId.includes("bakery") ? "🎂" : p.shopId.includes("florist") ? "💐" : "🏪";
@@ -769,8 +1110,7 @@
 
       // Quick prompts
       const prompts = QUICK_PROMPTS_BY_SHOP[profile.shopId] || [];
-      const qpContainer = document.getElementById("quick-prompts");
-      qpContainer.innerHTML = prompts
+      document.getElementById("quick-prompts").innerHTML = prompts
         .map(
           (prompt, idx) =>
             `<button type="button" onclick="sendQuickPrompt(${idx})" class="text-[11px] bg-white hover:bg-indigo-50 text-slate-700 hover:text-indigo-700 border border-slate-200 rounded-lg px-2 py-1 transition text-left">${escapeHtml(prompt)}</button>`
@@ -779,7 +1119,7 @@
 
       // Chat messages
       const chatBox = document.getElementById("chat-messages");
-      chatBox.innerHTML = order.messages
+      chatBox.innerHTML = session.messages
         .map((m) => {
           const isUser = m.role === "user";
           return `
@@ -798,14 +1138,21 @@
       chatBox.scrollTop = chatBox.scrollHeight;
 
       // Order Panel
-      const draftCalc = calculateDraftTotals(profile, order.draft.items);
-      const hasUnapproved = hasDraftChangesComparedToLatest(order, latest);
-      const displayStatus = latest && !hasUnapproved ? latest.status : "draft";
-      const statusMeta = getStatusMeta(displayStatus);
+      const displaySnapshot = !unapproved && order ? order.snapshot : session.quote || localQuote(profile, session.draft);
+      const displayState = order && !unapproved ? order.state : "draft";
+      const statusMeta = getStatusMeta(displayState);
+      const paidKopecks = order ? order.paidKopecks : 0;
+      const dueKopecks = Math.max(0, displaySnapshot.requiredPrepaymentKopecks - paidKopecks);
 
-      document.getElementById("order-version-badge").textContent = latest
-        ? `Версия v${latest.version}`
+      document.getElementById("order-version-badge").textContent = order
+        ? `Версия v${order.version}`
         : "Черновик";
+
+      const deadlineText = session.draft.dueDate
+        ? session.draft.dueTime
+          ? `${session.draft.dueLabel || session.draft.dueDate} в ${session.draft.dueTime}`
+          : session.draft.dueLabel || session.draft.dueDate
+        : "Не указан";
 
       const orderPanel = document.getElementById("order-panel");
       orderPanel.innerHTML = `
@@ -817,26 +1164,26 @@
         <div class="grid grid-cols-2 gap-2 text-xs">
           <div class="bg-slate-50 p-2.5 rounded-xl border border-slate-100">
             <div class="text-slate-500">Срок исполнения</div>
-            <div class="font-semibold text-slate-900 mt-0.5">${escapeHtml(order.draft.deadline || "Не указан")}</div>
+            <div class="font-semibold text-slate-900 mt-0.5">${escapeHtml(deadlineText)}</div>
           </div>
           <div class="bg-slate-50 p-2.5 rounded-xl border border-slate-100">
-            <div class="text-slate-500">Пожелания</div>
-            <div class="font-semibold text-slate-900 mt-0.5">${escapeHtml(order.draft.requirements || "Нет")}</div>
+            <div class="text-slate-500">Требования</div>
+            <div class="font-semibold text-slate-900 mt-0.5">${escapeHtml(session.draft.requirements || "Нет")}</div>
           </div>
         </div>
 
         <div>
           <div class="text-xs font-semibold text-slate-500 uppercase mb-2">Состав заказа</div>
           ${
-            draftCalc.detailed.length === 0
+            displaySnapshot.items.length === 0
               ? `<div class="text-sm text-slate-400 italic">Позиции появятся после сообщения клиента</div>`
               : `<ul class="space-y-1.5">
-                  ${draftCalc.detailed
+                  ${displaySnapshot.items
                     .map(
                       (item) => `
                       <li class="flex justify-between items-center text-sm bg-slate-50 px-3 py-2 rounded-xl gap-2">
                         <span>${escapeHtml(item.name)} × ${item.quantity}</span>
-                        <span class="font-semibold shrink-0">${formatRub(item.lineTotalKopecks)}</span>
+                        <span class="font-semibold shrink-0">${formatRub(item.unitPriceKopecks * item.quantity)}</span>
                       </li>`
                     )
                     .join("")}
@@ -847,54 +1194,55 @@
         <div class="bg-slate-900 text-white rounded-xl p-3.5 space-y-1.5 text-sm">
           <div class="flex justify-between text-slate-300">
             <span>Итого по заказу</span>
-            <span>${formatRub(draftCalc.totalKopecks)}</span>
+            <span>${formatRub(displaySnapshot.totalKopecks)}</span>
           </div>
           <div class="flex justify-between text-slate-300">
             <span>Требуемая предоплата (${profile.prepaymentPercent}%)</span>
-            <span>${formatRub(draftCalc.requiredPrepaymentKopecks)}</span>
+            <span>${formatRub(displaySnapshot.requiredPrepaymentKopecks)}</span>
           </div>
           <div class="flex justify-between text-emerald-400">
             <span>Подтверждено оплатами</span>
-            <span>${formatRub(order.confirmedPaidKopecks)}</span>
+            <span>${formatRub(paidKopecks)}</span>
           </div>
           <div class="border-t border-slate-700 pt-1.5 mt-1.5 flex justify-between font-bold text-base">
             <span>К оплате</span>
-            <span>${formatRub(Math.max(0, draftCalc.requiredPrepaymentKopecks - order.confirmedPaidKopecks))}</span>
+            <span>${formatRub(dueKopecks)}</span>
           </div>
         </div>
 
         ${
-          hasUnapproved
+          unapproved
             ? `<button
                 type="button"
-                onclick="approveDraftAsVersion()"
-                class="w-full py-2.5 px-4 bg-indigo-600 hover:bg-indigo-700 text-white font-semibold rounded-xl text-sm transition shadow-sm"
+                onclick="approveDraftAsVersion(false)"
+                ${session.isBusy ? "disabled" : ""}
+                class="w-full py-2.5 px-4 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white font-semibold rounded-xl text-sm transition shadow-sm"
               >
-                Согласовать версию v${order.versions.length + 1}
+                ${session.isBusy ? "Сохранение..." : `Согласовать версию v${order ? order.version + 1 : 1}`}
               </button>`
             : ""
         }
 
         ${
-          latest && !hasUnapproved && latest.amountDueKopecks > 0
+          order && !unapproved && order.dueKopecks > 0
             ? `<div class="border border-slate-200 rounded-xl p-3 space-y-2.5 bg-slate-50">
-                <div class="text-xs font-semibold text-slate-700">Оплата через MCP ЮKassa (v${latest.version})</div>
+                <div class="text-xs font-semibold text-slate-700">Оплата через MCP ЮKassa (v${order.version})</div>
                 ${
-                  !latest.payment || !latest.payment.confirmationUrl
+                  !order.payment || !order.payment.url
                     ? `<div class="flex gap-2">
                         <button
                           type="button"
-                          onclick="createPaymentLink(false)"
-                          ${order.isPaymentRequestInFlight ? "disabled" : ""}
+                          onclick="createPaymentLink(false, false)"
+                          ${session.isBusy ? "disabled" : ""}
                           class="flex-1 py-2 px-3 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white font-medium rounded-xl text-xs transition"
                         >
-                          ${order.isPaymentRequestInFlight ? "Создание ссылки..." : `Создать ссылку (${formatRub(latest.amountDueKopecks)})`}
+                          ${session.isBusy ? "Создание счёта..." : `Выставить счёт (${formatRub(order.dueKopecks)})`}
                         </button>
                         ${
                           !appState.useServerApi
                             ? `<button
                                 type="button"
-                                onclick="createPaymentLink(true)"
+                                onclick="createPaymentLink(true, false)"
                                 class="py-2 px-2.5 bg-rose-100 hover:bg-rose-200 text-rose-800 font-medium rounded-xl text-xs transition"
                                 title="Проверить сценарий таймаута"
                               >
@@ -905,10 +1253,10 @@
                       </div>`
                     : `<div class="space-y-2">
                         <div class="text-[11px] text-slate-500 break-all">
-                          ID платежа: <span class="font-mono text-slate-800">${escapeHtml(latest.payment.paymentId)}</span>
+                          ID платежа: <span class="font-mono text-slate-800">${escapeHtml(order.payment.paymentId)}</span>
                         </div>
                         <a
-                          href="${escapeHtml(latest.payment.confirmationUrl)}"
+                          href="${escapeHtml(order.payment.url)}"
                           target="_blank"
                           rel="noopener noreferrer"
                           class="block w-full text-center py-2 px-3 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-semibold rounded-xl text-xs border border-indigo-200 transition"
@@ -917,13 +1265,22 @@
                         </a>
                         <button
                           type="button"
+                          onclick="createPaymentLink(false, false)"
+                          ${session.isBusy ? "disabled" : ""}
+                          class="w-full py-1.5 px-3 border border-slate-300 bg-white hover:bg-slate-100 text-slate-700 font-medium rounded-xl text-xs transition"
+                        >
+                          Выставить счёт повторно (идемпотентность)
+                        </button>
+                        <button
+                          type="button"
                           onclick="checkPaymentStatus()"
+                          ${session.isBusy ? "disabled" : ""}
                           class="w-full py-2 px-3 bg-slate-900 hover:bg-slate-800 text-white font-medium rounded-xl text-xs transition"
                         >
                           Проверить оплату (get_payment)
                         </button>
                         ${
-                          !appState.useServerApi && !latest.payment.demoPaid
+                          !appState.useServerApi && !order.payment.demoPaid
                             ? `<button
                                 type="button"
                                 onclick="simulateCustomerPaidInYookassa()"
@@ -936,13 +1293,14 @@
                       </div>`
                 }
                 ${
-                  latest.status === "needs_verification"
+                  order.state === "review" || order.state === "creating"
                     ? `<button
                         type="button"
                         onclick="checkPaymentStatus()"
+                        ${session.isBusy ? "disabled" : ""}
                         class="w-full py-2 px-3 bg-rose-600 hover:bg-rose-700 text-white font-medium rounded-xl text-xs transition"
                       >
-                        Сверить операцию (get_payment)
+                        Сверить операцию (/check)
                       </button>`
                     : ""
                 }
@@ -951,13 +1309,14 @@
         }
 
         ${
-          latest && latest.status === "confirmed" && latest.payment
+          order && order.state === "active" && order.payment
             ? `<button
                 type="button"
                 onclick="checkPaymentStatus()"
+                ${session.isBusy ? "disabled" : ""}
                 class="w-full py-2 px-3 border border-slate-200 hover:bg-slate-50 text-slate-600 font-medium rounded-xl text-xs transition"
               >
-                Повторно проверить платёж (проверка идемпотентности)
+                Повторно проверить платёж (идемпотентность)
               </button>`
             : ""
         }
@@ -968,9 +1327,21 @@
       const procurementDate = document.getElementById("procurement-date-label");
       const procurementPanel = document.getElementById("procurement-panel");
 
-      procurementDate.textContent = active ? `На срок: ${active.deadline}` : "На дату заказа";
+      const materials =
+        session.purchases && Array.isArray(session.purchases.materials)
+          ? session.purchases.materials
+          : order && order.activeSnapshot
+            ? order.activeSnapshot.materials
+            : [];
 
-      if (!active) {
+      const activeDate =
+        (session.purchases && session.purchases.date) ||
+        (order && order.activeSnapshot && order.activeSnapshot.dueDate) ||
+        session.draft.dueDate;
+
+      procurementDate.textContent = activeDate ? `На дату: ${activeDate}` : "На дату заказа";
+
+      if (!materials.length) {
         procurementBadge.textContent = "Пусто";
         procurementBadge.className = "text-xs font-medium px-2.5 py-0.5 rounded-full bg-slate-100 text-slate-600";
         procurementPanel.innerHTML = `
@@ -983,21 +1354,21 @@
           </div>
         `;
       } else {
-        const materials = aggregateMaterials(profile, active);
-        const isPendingNewerVersion = latest && latest.version > active.version;
+        const isPendingNewer = order && order.activeVersion && order.version > order.activeVersion;
 
-        procurementBadge.textContent = `Активна v${active.version}`;
+        procurementBadge.textContent =
+          order && order.activeVersion ? `Активна v${order.activeVersion}` : "Активна";
         procurementBadge.className = "text-xs font-medium px-2.5 py-0.5 rounded-full bg-emerald-100 text-emerald-800";
 
         procurementPanel.innerHTML = `
           ${
-            isPendingNewerVersion
+            isPendingNewer
               ? `<div class="p-3 rounded-xl bg-orange-50 border border-orange-200 text-orange-900 text-xs">
-                  <strong>Ожидается доплата по v${latest.version} (${formatRub(latest.amountDueKopecks)}).</strong><br/>
-                  Пока доплата не подтверждена, в закупке остаётся исходный состав версии <strong>v${active.version}</strong>.
+                  <strong>Ожидается доплата по v${order.version} (${formatRub(order.dueKopecks)}).</strong><br/>
+                  Пока доплата не подтверждена, в закупке остаётся исходный состав версии <strong>v${order.activeVersion}</strong>.
                 </div>`
               : `<div class="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-900 text-xs">
-                  Закупка сформирована по подтверждённой версии <strong>v${active.version}</strong> (${escapeHtml(profile.name)}).
+                  Активная закупка по подтверждённым заказам (${escapeHtml(profile.name)}).
                 </div>`
           }
 
@@ -1018,7 +1389,7 @@
       }
     }
 
-    initProfiles();
+    initApp();
   </script>
 </body>
 </html>
