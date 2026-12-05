@@ -16,6 +16,19 @@
       background-color: #cbd5e1;
       border-radius: 9999px;
     }
+    #chat-grid.split-chat { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    #workspace.stock-layout #dialog-section { height: min(58vh, 550px); min-height: 340px; }
+    @media (max-width: 640px) {
+      #chat-grid.split-chat { grid-template-columns: minmax(0, 1fr); overflow-y: auto; }
+      #chat-grid.split-chat .chat-thread { min-height: 220px; }
+    }
+    @media (min-width: 1024px) {
+      #workspace.stock-layout > section { height: calc(100vh - 185px); min-height: 460px; }
+      #workspace.stock-layout #dialog-section { height: calc(100vh - 185px); min-height: 460px; }
+      #workspace.stock-layout #dialog-section { grid-column: span 7 / span 7; }
+      #workspace.stock-layout #order-section { grid-column: span 3 / span 3; }
+      #workspace.stock-layout #procurement-section { grid-column: span 2 / span 2; }
+    }
   </style>
 </head>
 <body class="bg-slate-50 text-slate-900 min-h-screen flex flex-col">
@@ -46,7 +59,7 @@
           type="text"
           value=""
           class="hidden border border-slate-300 rounded-lg px-2 py-1 text-xs w-44 focus:outline-none focus:ring-2 focus:ring-indigo-500"
-          placeholder="http://127.0.0.1:8080"
+          placeholder="http://127.0.0.1:8000"
         />
         <button
           type="button"
@@ -60,10 +73,27 @@
     </div>
   </header>
 
+  <section id="inventory-panel" class="hidden max-w-7xl w-full mx-auto px-4 pt-4" aria-labelledby="inventory-title">
+    <div class="rounded-2xl border border-slate-200 bg-white p-3 sm:p-4 flex flex-wrap items-center gap-3">
+      <div>
+        <h2 id="inventory-title" class="font-semibold text-sm text-slate-900">Общий склад флориста</h2>
+        <p id="inventory-error" class="text-xs text-rose-700" role="status"></p>
+      </div>
+      <div id="inventory-balances" class="flex flex-wrap gap-2 flex-1" aria-live="polite"></div>
+      <details id="inventory-editor" class="text-sm">
+        <summary class="cursor-pointer font-medium text-indigo-700">Изменить остатки</summary>
+        <form id="inventory-form" onsubmit="saveInventory(event)" class="flex flex-wrap items-end gap-2 mt-2">
+          <div id="inventory-inputs" class="flex flex-wrap gap-2"></div>
+          <button type="submit" class="rounded-lg bg-indigo-600 px-3 py-1.5 text-white">Сохранить</button>
+        </form>
+      </details>
+    </div>
+  </section>
+
   <!-- Main 3-column Workspace -->
-  <main class="max-w-7xl w-full mx-auto px-4 py-4 flex-1 grid grid-cols-1 lg:grid-cols-12 gap-4">
+  <main id="workspace" class="max-w-7xl w-full mx-auto px-4 py-4 flex-1 grid grid-cols-1 lg:grid-cols-12 gap-4">
     <!-- Column 1: Dialogue -->
-    <section class="lg:col-span-4 bg-white rounded-2xl border border-slate-200 shadow-sm flex flex-col h-[calc(100vh-110px)] min-h-[540px]">
+    <section id="dialog-section" class="lg:col-span-4 bg-white rounded-2xl border border-slate-200 shadow-sm flex flex-col h-[calc(100vh-110px)] min-h-[540px]">
       <div class="px-4 py-3 border-b border-slate-100 flex items-center justify-between gap-2">
         <div class="min-w-0">
           <h2 class="font-semibold text-sm text-slate-900">Диалог с клиентом</h2>
@@ -77,32 +107,46 @@
       <!-- Quick Prompts for Live Demo (synced with role-2/demo.txt) -->
       <div id="quick-prompts" class="px-3 py-2 bg-slate-50 border-b border-slate-100 flex flex-wrap gap-1.5"></div>
 
-      <!-- Chat History -->
-      <div id="chat-messages" class="flex-1 overflow-y-auto p-4 space-y-3 chat-scroll"></div>
+      <div id="chat-grid" class="flex flex-col min-h-0 flex-1">
+        <div class="chat-thread flex flex-col min-h-0 min-w-0 flex-1">
+          <div id="client-1-heading" class="hidden px-3 pt-2 text-xs font-semibold">Клиент 1</div>
+          <div id="client-1-actions" class="hidden px-3 pt-1 space-y-1"></div>
+          <div id="chat-messages" class="flex-1 overflow-y-auto px-3 py-3 space-y-2 chat-scroll"></div>
 
       <!-- Message Form -->
-      <form onsubmit="handleChatSubmit(event)" class="p-3 border-t border-slate-100 flex gap-2">
+      <form onsubmit="handleChatSubmit(event, 1)" class="p-2 border-t border-slate-100 flex gap-1">
         <input
           id="chat-input"
           type="text"
           autocomplete="off"
           placeholder="Сообщение клиента..."
-          class="flex-1 border border-slate-300 rounded-xl px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"
+          class="min-w-0 flex-1 border border-slate-300 rounded-xl px-2 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"
         />
         <button
           id="chat-submit-btn"
           type="submit"
-          class="bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white px-4 py-2 rounded-xl text-sm font-medium transition shrink-0"
+          class="bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white px-2 py-2 rounded-xl text-sm font-medium transition shrink-0"
         >
           Отправить
         </button>
       </form>
+        </div>
+        <div id="client-2-thread" class="chat-thread hidden flex flex-col min-h-0 min-w-0 border-l border-slate-100">
+          <div class="px-3 pt-2 text-xs font-semibold">Клиент 2</div>
+          <div id="client-2-actions" class="px-3 pt-1 space-y-1"></div>
+          <div id="client-2-messages" class="flex-1 overflow-y-auto px-3 py-3 space-y-2 chat-scroll" aria-label="Диалог клиента 2"></div>
+          <form onsubmit="handleChatSubmit(event, 2)" class="p-2 border-t border-slate-100 flex gap-1">
+            <input id="chat-input-2" type="text" autocomplete="off" placeholder="Сообщение клиента 2…" aria-label="Сообщение клиента 2" class="min-w-0 flex-1 border border-slate-300 rounded-xl px-2 py-2 text-sm">
+            <button id="chat-submit-btn-2" type="submit" class="bg-indigo-600 disabled:opacity-50 text-white px-2 py-2 rounded-xl text-sm font-medium">Отправить</button>
+          </form>
+        </div>
+      </div>
     </section>
 
     <!-- Column 2: Order, Versions & Payment -->
-    <section class="lg:col-span-4 bg-white rounded-2xl border border-slate-200 shadow-sm flex flex-col h-[calc(100vh-110px)] min-h-[540px] overflow-hidden">
+    <section id="order-section" class="lg:col-span-4 bg-white rounded-2xl border border-slate-200 shadow-sm flex flex-col h-[calc(100vh-110px)] min-h-[540px] overflow-hidden">
       <div class="px-4 py-3 border-b border-slate-100 flex items-center justify-between">
-        <h2 class="font-semibold text-sm text-slate-900">Заказ и оплата</h2>
+        <h2 id="order-section-title" class="font-semibold text-sm text-slate-900">Заказ и оплата</h2>
         <span id="order-version-badge" class="text-xs font-semibold px-2.5 py-0.5 rounded-full bg-slate-100 text-slate-600">
           Черновик
         </span>
@@ -112,7 +156,7 @@
     </section>
 
     <!-- Column 3: Active Procurement -->
-    <section class="lg:col-span-4 bg-white rounded-2xl border border-slate-200 shadow-sm flex flex-col h-[calc(100vh-110px)] min-h-[540px] overflow-hidden">
+    <section id="procurement-section" class="lg:col-span-4 bg-white rounded-2xl border border-slate-200 shadow-sm flex flex-col h-[calc(100vh-110px)] min-h-[540px] overflow-hidden">
       <div class="px-4 py-3 border-b border-slate-100 flex items-center justify-between">
         <div>
           <h2 class="font-semibold text-sm text-slate-900">Активная закупка</h2>
@@ -127,6 +171,7 @@
     </section>
   </main>
 
+  <script src="stock.js"></script>
   <script>
     // =========================================================================
     // 1. ПРОФИЛИ ПО УМОЛЧАНИЮ (точная копия role-2/profiles.json)
@@ -220,10 +265,14 @@
     const appState = {
       profiles: [],
       currentShopId: "",
+      currentClient: 1,
       useServerApi: false,
       llmConfigured: false,
       llmModel: "",
       serverRestored: false,
+      inventoryByShop: {},
+      inventoryErrors: {},
+      inventorySequence: {},
       sessionsByMode: {
         demo: {},
         server: {}
@@ -302,9 +351,11 @@
       };
     }
 
-    function createInitialSession(profile) {
+    function createInitialSession(profile, key, mode) {
       return {
         shopId: profile.shopId,
+        key,
+        mode,
         messages: [
           {
             role: "assistant",
@@ -323,6 +374,7 @@
         order: null,
         purchases: null,
         pendingClarification: null,
+        stockOffer: null,
         isBusy: false,
         demoVersions: [],
         demoPaidKopecks: 0,
@@ -332,9 +384,8 @@
 
     function ensureSessionsForMode(modeKey) {
       appState.profiles.forEach((profile) => {
-        if (!appState.sessionsByMode[modeKey][profile.shopId]) {
-          appState.sessionsByMode[modeKey][profile.shopId] = createInitialSession(profile);
-        }
+        getClientSession(profile, 1, modeKey);
+        if (modeKey === "server" && profile.inventory?.length) getClientSession(profile, 2, modeKey);
       });
     }
 
@@ -344,7 +395,7 @@
       if (window.location.protocol.startsWith("http")) {
         return "";
       }
-      return "http://127.0.0.1:8080";
+      return "http://127.0.0.1:8000";
     }
 
     async function apiRequest(method, path, body = null) {
@@ -365,6 +416,7 @@
         const msg = data && data.error ? data.error : `Ошибка сервера (${response.status})`;
         const err = new Error(msg);
         err.status = response.status;
+        err.stock = data?.code === "stock_shortage" ? data.stock : null;
         throw err;
       }
       return data;
@@ -391,10 +443,10 @@
       ensureSessionsForMode("server");
       const savedMap = readSavedOrderIds();
 
-      for (const profile of appState.profiles) {
-        const savedOrderId = savedMap[profile.shopId];
+      for (const session of Object.values(appState.sessionsByMode.server)) {
+        const savedOrderId = savedMap[session.key];
         if (!savedOrderId) continue;
-        const session = appState.sessionsByMode.server[profile.shopId];
+        const profile = appState.profiles.find(item => item.shopId === session.shopId);
         try {
           const order = await apiRequest("GET", `/api/orders/${encodeURIComponent(savedOrderId)}`);
           session.order = order;
@@ -407,8 +459,8 @@
             role: "assistant",
             text: `🔄 Восстановлен серверный заказ (версия v${order.version}).`
           });
-        } catch (_err) {
-          saveOrderId(profile.shopId, null);
+        } catch (error) {
+          if (error.status === 404) saveOrderId(session.key, null);
         }
       }
       appState.serverRestored = true;
@@ -453,6 +505,7 @@
       if (appState.useServerApi) {
         await checkLlmStatus();
         await restoreOrdersFromServer();
+        await refreshInventory(getCurrentProfile());
       }
       render();
     }
@@ -475,9 +528,8 @@
     }
 
     function getCurrentSession() {
-      const modeKey = getActiveModeKey();
-      ensureSessionsForMode(modeKey);
-      return appState.sessionsByMode[modeKey][appState.currentShopId];
+      const profile = getCurrentProfile();
+      return profile ? getClientSession(profile, stockMode(profile) ? appState.currentClient : 1) : null;
     }
 
     function buildDraftPayload(draft) {
@@ -618,11 +670,12 @@
       return `${hours}:${minutes}`;
     }
 
-    async function fetchQuote(profile, draft) {
-      if (appState.useServerApi) {
+    async function fetchQuote(profile, draft, session) {
+      if (session.mode === "server") {
         return apiRequest("POST", "/api/quote", {
           shopId: profile.shopId,
-          draft: buildDraftPayload(draft)
+          draft: buildDraftPayload(draft),
+          orderId: session.order?.orderId || null
         });
       }
       return localQuote(profile, draft);
@@ -659,7 +712,8 @@
     }
 
     async function refreshPurchases(session) {
-      return refreshPurchasesForSession(getCurrentProfile(), session, appState.useServerApi);
+      const profile = appState.profiles.find(item => item.shopId === session.shopId);
+      return refreshPurchasesForSession(profile, session, session.mode === "server");
     }
 
     // =========================================================================
@@ -688,7 +742,7 @@
 
         if (session.draft.items.length > 0 && session.draft.dueAt) {
           try {
-            session.quote = await fetchQuote(profile, session.draft);
+            session.quote = await fetchQuote(profile, session.draft, session);
           } catch (err) {
             session.messages.push({ role: "assistant", text: `⚠️ ${err.message}` });
             return true;
@@ -697,6 +751,8 @@
           session.quote = null;
         }
 
+        if (showStockOffer(session, session.quote?.stock)) return true;
+
         if (llmResult.confirmOrder && session.draft.items.length > 0 && session.draft.dueAt) {
           session.messages.push({
             role: "assistant",
@@ -704,9 +760,9 @@
           });
           session.isBusy = false;
           render();
-          const approved = await approveDraftAsVersion(true);
+          const approved = await approveDraftAsVersion(true, session, profile);
           if (approved && session.order && session.order.dueKopecks > 0) {
-            await createPaymentLink(false, true);
+            await createPaymentLink(false, true, session);
           }
           return true;
         }
@@ -729,7 +785,7 @@
       } catch (err) {
         session.messages.push({
           role: "assistant",
-          text: `⚠️ Ошибка LLM (${err.message}). Проверьте OPENROUTER_API_KEY в окружении web/app.py.`
+          text: `⚠️ Ошибка LLM (${err.message}). Проверьте OPENROUTER_API_KEY в окружении сервера.`
         });
         return false;
       } finally {
@@ -738,20 +794,46 @@
       }
     }
 
-    async function handleChatSubmit(event) {
+    async function handleChatSubmit(event, client) {
       event.preventDefault();
-      const input = document.getElementById("chat-input");
+      const input = document.getElementById(client === 2 ? "chat-input-2" : "chat-input");
       const text = input.value.trim();
-      const session = getCurrentSession();
-      if (!text || session.isBusy) return;
-
       const profile = getCurrentProfile();
-      session.messages.push({ role: "user", text });
+      const session = getClientSession(profile, client);
+      if (!text || session.isBusy || session.chatProcessing) return;
       input.value = "";
+      selectClient(client);
+      return submitChat(text, session, profile);
+    }
+
+    async function submitChat(text, session, profile) {
+      if (!text || session.isBusy || session.chatProcessing) return;
+      session.chatProcessing = true;
+      try {
+        await processChat(text, session, profile);
+      } finally {
+        session.chatProcessing = false;
+        render();
+      }
+    }
+
+    async function processChat(text, session, profile) {
+      session.messages.push({ role: "user", text });
       render();
+      if (session.stockOffer) {
+        if (isAffirmative(text) || /^да,?\s*(соглас(ен|на)|подтверждаю)( на замену)?[.!]*$/i.test(text)) {
+          await acceptStockOffer(profile, session);
+          return;
+        }
+        if (/^(нет|только бел|без розовых)/i.test(text)) {
+          declineStockOffer(session);
+          return;
+        }
+        session.stockOffer = null;
+      }
 
       // В режиме «Сервер API» при настроенном OpenRouter используем реальную LLM
-      if (appState.useServerApi && appState.llmConfigured) {
+      if (session.mode === "server" && appState.llmConfigured) {
         await handleChatWithLlm(profile, session);
         return;
       }
@@ -783,7 +865,11 @@
           if (nextDraft.dueDate && nextDraft.dueTime) {
             nextDraft.dueAt = `${nextDraft.dueDate}T${nextDraft.dueTime}:00+03:00`;
             try {
-              session.quote = await fetchQuote(profile, nextDraft);
+              session.quote = await fetchQuote(profile, nextDraft, session);
+              if (showStockOffer(session, session.quote?.stock)) {
+                render();
+                return;
+              }
               const names = session.quote.items.map((i) => i.name).join(" + ");
               const reqPart = nextDraft.requirements ? `, ${nextDraft.requirements}` : "";
               session.messages.push({
@@ -791,9 +877,9 @@
                 text: `${names}${reqPart}, ${nextDraft.dueLabel || nextDraft.dueDate} в ${nextDraft.dueTime}. Предоплата ${profile.prepaymentPercent}%, ${formatRub(session.quote.requiredPrepaymentKopecks)}. Выставляю счёт.`
               });
               render();
-              const approved = await approveDraftAsVersion(true);
+              const approved = await approveDraftAsVersion(true, session, profile);
               if (approved && session.order && session.order.dueKopecks > 0) {
-                await createPaymentLink(false, true);
+                await createPaymentLink(false, true, session);
               }
               return;
             } catch (err) {
@@ -808,9 +894,9 @@
             text: "Заказ подтверждён! Сохраняю версию и запрашиваю счёт через MCP ЮKassa."
           });
           render();
-          const approved = await approveDraftAsVersion(true);
+          const approved = await approveDraftAsVersion(true, session, profile);
           if (approved && session.order && session.order.dueKopecks > 0) {
-            await createPaymentLink(false, true);
+            await createPaymentLink(false, true, session);
           }
           return;
         }
@@ -895,13 +981,17 @@
       }
 
       try {
-        session.quote = await fetchQuote(profile, nextDraft);
+        session.quote = await fetchQuote(profile, nextDraft, session);
       } catch (err) {
         session.messages.push({ role: "assistant", text: `⚠️ ${err.message}` });
         render();
         return;
       }
 
+      if (showStockOffer(session, session.quote?.stock)) {
+        render();
+        return;
+      }
       const paidKopecks = session.order ? session.order.paidKopecks : 0;
       const dueKopecks = Math.max(0, session.quote.requiredPrepaymentKopecks - paidKopecks);
       const isModification = Boolean(session.order);
@@ -934,20 +1024,17 @@
       const prompts = QUICK_PROMPTS_BY_SHOP[profile.shopId] || [];
       const text = prompts[index];
       if (!text) return;
-      document.getElementById("chat-input").value = text;
-      handleChatSubmit({ preventDefault: () => {} });
+      return submitChat(text, getCurrentSession(), profile);
     }
 
-    async function approveDraftAsVersion(silentChat = false) {
-      const session = getCurrentSession();
-      const profile = getCurrentProfile();
-      if (session.draft.items.length === 0 || !session.draft.dueAt) return false;
+    async function approveDraftAsVersion(silentChat = false, session = getCurrentSession(), profile = getCurrentProfile()) {
+      if (session.isBusy || session.draft.items.length === 0 || !session.draft.dueAt) return false;
 
       session.isBusy = true;
       render();
 
       try {
-        if (appState.useServerApi) {
+        if (session.mode === "server") {
           const payload = {
             shopId: profile.shopId,
             draft: buildDraftPayload(session.draft)
@@ -956,9 +1043,12 @@
             payload.orderId = session.order.orderId;
             payload.expectedVersion = session.order.version;
           }
+          payload.requestId = approvalKey(session, payload);
           session.order = await apiRequest("POST", "/api/orders", payload);
-          saveOrderId(profile.shopId, session.order.orderId);
+          saveOrderId(session.key, session.order.orderId);
+          clearApprovalKey(session);
           await refreshPurchases(session);
+          await refreshInventory(profile);
         } else {
           const snapshot = localQuote(profile, session.draft);
           const nextNum = session.demoVersions.length + 1;
@@ -1009,9 +1099,15 @@
         }
         return true;
       } catch (err) {
-        session.messages.push({ role: "assistant", text: `⚠️ ${err.message}` });
-        if (err.status === 409 && session.order && appState.useServerApi) {
-          await syncOrderFromServer();
+        if (err.stock) {
+          if (session.quote) session.quote.stock = err.stock;
+          showStockOffer(session, err.stock);
+          await refreshInventory(profile);
+        } else {
+          session.messages.push({ role: "assistant", text: `⚠️ ${err.message}` });
+          if (err.status === 409 && session.order && session.mode === "server") {
+            await syncOrderFromServer(session);
+          }
         }
         return false;
       } finally {
@@ -1020,9 +1116,8 @@
       }
     }
 
-    async function syncOrderFromServer() {
-      const session = getCurrentSession();
-      if (!appState.useServerApi || !session.order) return;
+    async function syncOrderFromServer(session) {
+      if (session.mode !== "server" || !session.order) return;
       try {
         session.order = await apiRequest("GET", `/api/orders/${encodeURIComponent(session.order.orderId)}`);
         await refreshPurchases(session);
@@ -1032,8 +1127,7 @@
       }
     }
 
-    async function createPaymentLink(simulateTimeout = false, silentOnReuse = false) {
-      const session = getCurrentSession();
+    async function createPaymentLink(simulateTimeout = false, silentOnReuse = false, session = getCurrentSession()) {
       const order = session.order;
       if (!order || order.dueKopecks <= 0 || session.isBusy) return;
 
@@ -1042,7 +1136,7 @@
       render();
 
       try {
-        if (appState.useServerApi) {
+        if (session.mode === "server") {
           const result = await apiRequest(
             "POST",
             `/api/orders/${encodeURIComponent(order.orderId)}/versions/${order.version}/payment`
@@ -1107,8 +1201,7 @@
       render();
     }
 
-    async function checkPaymentStatus() {
-      const session = getCurrentSession();
+    async function checkPaymentStatus(session = getCurrentSession()) {
       const order = session.order;
       if (!order || session.isBusy) return;
 
@@ -1118,13 +1211,14 @@
       render();
 
       try {
-        if (appState.useServerApi) {
+        if (session.mode === "server") {
           const result = await apiRequest(
             "POST",
             `/api/orders/${encodeURIComponent(order.orderId)}/versions/${order.version}/check`
           );
           session.order = result.order;
           await refreshPurchases(session);
+          await refreshInventory(appState.profiles.find(item => item.shopId === session.shopId));
 
           if (session.order.paidKopecks > prevPaid || session.order.activeVersion !== prevActive) {
             session.messages.push({
@@ -1144,7 +1238,7 @@
           } else if (session.order.state === "canceled") {
             session.messages.push({
               role: "assistant",
-              text: "❌ ЮKassa отменила платёж. Можно согласовать новую версию и выставить новый счёт."
+              text: "ЮKassa отменила платёж. Временный резерв этой версии снят."
             });
           } else {
             session.messages.push({
@@ -1202,11 +1296,14 @@
       ensureSessionsForMode(modeKey);
       if (!appState.sessionsByMode[modeKey][shopId]) return;
       appState.currentShopId = shopId;
+      appState.currentClient = 1;
       render();
+      refreshInventory(getCurrentProfile()).then(render);
     }
 
     async function toggleApiMode() {
       appState.useServerApi = document.getElementById("toggle-api-mode").checked;
+      appState.currentClient = 1;
       document.getElementById("api-base-url").classList.toggle("hidden", !appState.useServerApi);
 
       if (appState.useServerApi) {
@@ -1221,13 +1318,14 @@
           ensureSessionsForMode("server");
           await checkLlmStatus();
           await restoreOrdersFromServer();
+          await refreshInventory(getCurrentProfile());
         } catch (err) {
           ensureSessionsForMode("server");
           appState.llmConfigured = false;
           const session = getCurrentSession();
           session.messages.push({
             role: "assistant",
-            text: `⚠️ Не удалось подключиться к серверу API (${err.message}). Запустите python -m server и python -m web.app.`
+            text: `⚠️ Не удалось подключиться к серверу API (${err.message}). Запустите python -m server.`
           });
         }
       } else {
@@ -1239,10 +1337,18 @@
     function resetCurrentSellerOrder() {
       const profile = getCurrentProfile();
       const modeKey = getActiveModeKey();
-      if (modeKey === "server") {
-        saveOrderId(profile.shopId, null);
+      const session = getCurrentSession();
+      if (session.isBusy || session.chatProcessing) return;
+      if (stockMode(profile) && session.order && !["active", "canceled"].includes(session.order.state)) {
+        session.messages.push({role: "assistant", text: "У этого заказа активен резерв. Проверьте результат оплаты перед сбросом."});
+        render();
+        return;
       }
-      appState.sessionsByMode[modeKey][profile.shopId] = createInitialSession(profile);
+      if (modeKey === "server") {
+        saveOrderId(session.key, null);
+        clearApprovalKey(session);
+      }
+      appState.sessionsByMode[modeKey][session.key] = createInitialSession(profile, session.key, modeKey);
       render();
     }
 
@@ -1304,7 +1410,24 @@
       const order = session.order;
       const unapproved = hasUnapprovedChanges(session);
 
-      document.getElementById("chat-submit-btn").disabled = session.isBusy;
+      const showStock = stockMode(profile);
+      const firstSession = getClientSession(profile, 1);
+      const secondSession = showStock ? getClientSession(profile, 2) : null;
+      document.getElementById("workspace").classList.toggle("stock-layout", showStock);
+      document.getElementById("chat-grid").classList.toggle("split-chat", showStock);
+      document.getElementById("client-1-heading").classList.toggle("hidden", !showStock);
+      document.getElementById("client-1-actions").classList.toggle("hidden", !showStock);
+      document.getElementById("client-2-thread").classList.toggle("hidden", !showStock);
+      document.getElementById("chat-submit-btn").disabled = Boolean(firstSession.isBusy || firstSession.chatProcessing);
+      if (showStock) {
+        document.getElementById("chat-submit-btn-2").disabled = Boolean(secondSession.isBusy || secondSession.chatProcessing);
+        document.getElementById("client-1-actions").innerHTML = renderClientActions(firstSession, profile, 1);
+        document.getElementById("client-2-actions").innerHTML = renderClientActions(secondSession, profile, 2);
+      }
+      document.getElementById("order-section-title").textContent = showStock
+        ? `Заказ клиента ${appState.currentClient}`
+        : "Заказ и оплата";
+      renderInventory(profile);
 
       document.getElementById("seller-tabs").innerHTML = appState.profiles
         .map((p) => {
@@ -1337,7 +1460,8 @@
       }
 
       document.getElementById("chat-profile-subtitle").textContent =
-        `${profile.name} (${profile.shopId}) · Предоплата ${profile.prepaymentPercent}%`;
+        `${profile.name} (${profile.shopId}) · Предоплата ${profile.prepaymentPercent}%` +
+        (showStock ? ` · Быстрые реплики для клиента ${appState.currentClient}` : "");
 
       const prompts = QUICK_PROMPTS_BY_SHOP[profile.shopId] || [];
       document.getElementById("quick-prompts").innerHTML = prompts
@@ -1347,8 +1471,9 @@
         )
         .join("");
 
-      const chatBox = document.getElementById("chat-messages");
-      chatBox.innerHTML = session.messages
+      function renderChat(target, messages) {
+        const chatBox = document.getElementById(target);
+        chatBox.innerHTML = messages
         .map((m) => {
           const isUser = m.role === "user";
           return `
@@ -1364,7 +1489,10 @@
           `;
         })
         .join("");
-      chatBox.scrollTop = chatBox.scrollHeight;
+        chatBox.scrollTop = chatBox.scrollHeight;
+      }
+      renderChat("chat-messages", firstSession.messages);
+      if (secondSession) renderChat("client-2-messages", secondSession.messages);
 
       const displaySnapshot = !unapproved && order ? order.snapshot : session.quote || localQuote(profile, session.draft);
       const displayState = order && !unapproved ? order.state : "draft";
@@ -1396,7 +1524,11 @@
       orderPanel.innerHTML = `
         <div class="p-3 rounded-xl border ${statusMeta.badgeClass}">
           <div class="text-xs font-bold uppercase tracking-wide">${escapeHtml(statusMeta.label)}</div>
-          <div class="text-xs mt-0.5 opacity-90">${escapeHtml(statusMeta.desc)}</div>
+          <div class="text-xs mt-0.5 opacity-90">${escapeHtml(
+            showStock && displayState === "awaiting_prepayment"
+              ? "Цветы в резерве. В закупку этот заказ попадёт после подтверждения оплаты."
+              : statusMeta.desc
+          )}</div>
         </div>
 
         ${
@@ -1466,7 +1598,7 @@
         </div>
 
         ${
-          unapproved
+          (unapproved || (order?.state === "canceled" && session.draft.dueAt)) && !session.stockOffer && session.quote?.stock?.available !== false
             ? `<button
                 type="button"
                 onclick="approveDraftAsVersion(false)"
@@ -1479,7 +1611,7 @@
         }
 
         ${
-          order && !unapproved && order.dueKopecks > 0
+          order && order.state !== "canceled" && !unapproved && order.dueKopecks > 0
             ? `<div class="border border-slate-200 rounded-xl p-3 space-y-2.5 bg-slate-50">
                 <div class="text-xs font-semibold text-slate-700">Оплата через MCP ЮKassa (v${order.version})</div>
                 ${
@@ -1644,6 +1776,7 @@
     }
 
     initApp();
+    window.setInterval(refreshStockWorkspace, 10000);
   </script>
 </body>
 </html>

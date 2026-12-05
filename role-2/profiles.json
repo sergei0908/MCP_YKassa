@@ -32,6 +32,13 @@
     "shopId": "demo-florist",
     "name": "Флорист",
     "prepaymentPercent": 100,
+    "inventory": [
+      { "id": "white-rose", "name": "Белая роза", "unit": "шт.", "initialQuantity": 20 },
+      { "id": "pink-rose", "name": "Розовая роза", "unit": "шт.", "initialQuantity": 20 }
+    ],
+    "stockSubstitutions": {
+      "white-rose-bouquet": "mixed-rose-bouquet"
+    },
     "catalog": [
       {
         "id": "white-rose-bouquet",
@@ -39,6 +46,16 @@
         "priceKopecks": 450000,
         "materials": [
           { "name": "Белая роза", "quantity": 15, "unit": "шт." },
+          { "name": "Крафтовая упаковка", "quantity": 1, "unit": "шт." }
+        ]
+      },
+      {
+        "id": "mixed-rose-bouquet",
+        "name": "Букет из 5 белых и 10 розовых роз",
+        "priceKopecks": 450000,
+        "materials": [
+          { "name": "Белая роза", "quantity": 5, "unit": "шт." },
+          { "name": "Розовая роза", "quantity": 10, "unit": "шт." },
           { "name": "Крафтовая упаковка", "quantity": 1, "unit": "шт." }
         ]
       }
