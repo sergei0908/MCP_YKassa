@@ -28,7 +28,7 @@
         </div>
         <div>
           <h1 class="text-base font-bold leading-tight text-slate-900">Заказ к сроку</h1>
-          <p class="text-xs text-slate-500">Переписка → Согласование → MCP ЮKassa → Активная закупка</p>
+          <p class="text-xs text-slate-500">Переписка (LLM) → Согласование → MCP ЮKassa → Активная закупка</p>
         </div>
       </div>
 
@@ -46,7 +46,7 @@
           type="text"
           value=""
           class="hidden border border-slate-300 rounded-lg px-2 py-1 text-xs w-44 focus:outline-none focus:ring-2 focus:ring-indigo-500"
-          placeholder="http://127.0.0.1:8000"
+          placeholder="http://127.0.0.1:8080"
         />
         <button
           type="button"
@@ -90,8 +90,9 @@
           class="flex-1 border border-slate-300 rounded-xl px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"
         />
         <button
+          id="chat-submit-btn"
           type="submit"
-          class="bg-indigo-600 hover:bg-indigo-700 text-white px-4 py-2 rounded-xl text-sm font-medium transition shrink-0"
+          class="bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white px-4 py-2 rounded-xl text-sm font-medium transition shrink-0"
         >
           Отправить
         </button>
@@ -206,17 +207,32 @@
       "декабря": "12"
     };
 
-    const STORAGE_KEY_ORDERS = "zks_order_ids_v1";
+    const MONTH_NAMES_GENITIVE = [
+      "января", "февраля", "марта", "апреля", "мая", "июня",
+      "июля", "августа", "сентября", "октября", "ноября", "декабря"
+    ];
+
+    const STORAGE_KEY_ORDERS = "zks_server_order_ids_v1";
 
     // =========================================================================
-    // 2. СОСТОЯНИЕ ПРИЛОЖЕНИЯ (синхронизировано с сервером Роли 1)
+    // 2. СОСТОЯНИЕ ПРИЛОЖЕНИЯ (раздельные сессии для demo и server)
     // =========================================================================
     const appState = {
       profiles: [],
       currentShopId: "",
       useServerApi: false,
-      sessionsByShop: {}
+      llmConfigured: false,
+      llmModel: "",
+      serverRestored: false,
+      sessionsByMode: {
+        demo: {},
+        server: {}
+      }
     };
+
+    function getActiveModeKey() {
+      return appState.useServerApi ? "server" : "demo";
+    }
 
     function escapeHtml(value) {
       return String(value ?? "")
@@ -225,6 +241,28 @@
         .replace(/>/g, "&gt;")
         .replace(/"/g, "&quot;")
         .replace(/'/g, "&#39;");
+    }
+
+    function getMoscowDateInfo(offsetDays = 0) {
+      const moscowMs = Date.now() + 3 * 3600 * 1000 + offsetDays * 86400 * 1000;
+      const d = new Date(moscowMs);
+      const year = d.getUTCFullYear();
+      const monthIdx = d.getUTCMonth();
+      const day = d.getUTCDate();
+      const mm = String(monthIdx + 1).padStart(2, "0");
+      const dd = String(day).padStart(2, "0");
+      return {
+        year,
+        dueDate: `${year}-${mm}-${dd}`,
+        dueLabel: `${day} ${MONTH_NAMES_GENITIVE[monthIdx]}`
+      };
+    }
+
+    function formatIsoDateRu(isoDate) {
+      if (!isoDate || !/^\d{4}-\d{2}-\d{2}$/.test(isoDate)) return isoDate || "";
+      const [, mm, dd] = isoDate.split("-");
+      const monthName = MONTH_NAMES_GENITIVE[Number(mm) - 1];
+      return monthName ? `${Number(dd)} ${monthName}` : isoDate;
     }
 
     function readSavedOrderIds() {
@@ -258,7 +296,7 @@
         items: (snap.items || []).map((i) => ({ catalogId: i.catalogId, quantity: i.quantity })),
         dueDate: snap.dueDate || null,
         dueTime: timeMatch ? timeMatch[1] : null,
-        dueLabel: snap.dueDate || null,
+        dueLabel: snap.dueDate ? formatIsoDateRu(snap.dueDate) : null,
         dueAt: dueAt || null,
         requirements: snap.requirements || ""
       };
@@ -292,13 +330,21 @@
       };
     }
 
+    function ensureSessionsForMode(modeKey) {
+      appState.profiles.forEach((profile) => {
+        if (!appState.sessionsByMode[modeKey][profile.shopId]) {
+          appState.sessionsByMode[modeKey][profile.shopId] = createInitialSession(profile);
+        }
+      });
+    }
+
     function getApiBaseUrl() {
       const inputVal = document.getElementById("api-base-url").value.trim().replace(/\/$/, "");
       if (inputVal) return inputVal;
       if (window.location.protocol.startsWith("http")) {
         return "";
       }
-      return "http://127.0.0.1:8000";
+      return "http://127.0.0.1:8080";
     }
 
     async function apiRequest(method, path, body = null) {
@@ -324,13 +370,31 @@
       return data;
     }
 
+    async function checkLlmStatus() {
+      if (!appState.useServerApi) {
+        appState.llmConfigured = false;
+        appState.llmModel = "";
+        return;
+      }
+      try {
+        const status = await apiRequest("GET", "/api/chat/status");
+        appState.llmConfigured = Boolean(status && status.llmConfigured);
+        appState.llmModel = (status && status.model) || "";
+      } catch (_err) {
+        appState.llmConfigured = false;
+        appState.llmModel = "";
+      }
+    }
+
     async function restoreOrdersFromServer() {
       if (!appState.useServerApi) return;
+      ensureSessionsForMode("server");
       const savedMap = readSavedOrderIds();
+
       for (const profile of appState.profiles) {
         const savedOrderId = savedMap[profile.shopId];
         if (!savedOrderId) continue;
-        const session = appState.sessionsByShop[profile.shopId];
+        const session = appState.sessionsByMode.server[profile.shopId];
         try {
           const order = await apiRequest("GET", `/api/orders/${encodeURIComponent(savedOrderId)}`);
           session.order = order;
@@ -338,15 +402,16 @@
           if (hydrated) {
             session.draft = hydrated;
           }
-          await refreshPurchasesForSession(profile, session);
+          await refreshPurchasesForSession(profile, session, true);
           session.messages.push({
             role: "assistant",
-            text: `🔄 Восстановлен заказ (версия v${order.version}) с сервера после обновления страницы.`
+            text: `🔄 Восстановлен серверный заказ (версия v${order.version}).`
           });
         } catch (_err) {
           saveOrderId(profile.shopId, null);
         }
       }
+      appState.serverRestored = true;
     }
 
     async function initApp() {
@@ -381,19 +446,19 @@
       }
 
       appState.profiles = loadedProfiles || FALLBACK_PROFILES;
-      appState.profiles.forEach((profile) => {
-        if (!appState.sessionsByShop[profile.shopId]) {
-          appState.sessionsByShop[profile.shopId] = createInitialSession(profile);
-        }
-      });
+      ensureSessionsForMode("demo");
+      ensureSessionsForMode("server");
       appState.currentShopId = appState.profiles[0].shopId;
 
-      await restoreOrdersFromServer();
+      if (appState.useServerApi) {
+        await checkLlmStatus();
+        await restoreOrdersFromServer();
+      }
       render();
     }
 
     // =========================================================================
-    // 3. УТИЛИТЫ ФОРМАТИРОВАНИЯ И ЛОКАЛЬНЫЙ РАСЧЁТ (1-в-1 с server/orders.py)
+    // 3. УТИЛИТЫ ФОРМАТИРОВАНИЯ И ЛОКАЛЬНЫЙ РАСЧЁТ
     // =========================================================================
     function formatRub(kopecks) {
       const value = Number.isFinite(kopecks) ? kopecks : 0;
@@ -410,7 +475,9 @@
     }
 
     function getCurrentSession() {
-      return appState.sessionsByShop[appState.currentShopId];
+      const modeKey = getActiveModeKey();
+      ensureSessionsForMode(modeKey);
+      return appState.sessionsByMode[modeKey][appState.currentShopId];
     }
 
     function buildDraftPayload(draft) {
@@ -491,7 +558,7 @@
     }
 
     // =========================================================================
-    // 4. РАЗБОР СООБЩЕНИЯ КЛИЕНТА (диалог Роли 2)
+    // 4. РАЗБОР ДАТ ПО МОСКВЕ И ЛОКАЛЬНЫЙ ФОЛЛБЭК ДЛЯ ДЕМО-РЕЖИМА
     // =========================================================================
     function appendRequirement(existing, addition) {
       if (!addition) return existing;
@@ -507,6 +574,17 @@
     }
 
     function extractDateInfo(text) {
+      const moscowToday = getMoscowDateInfo(0);
+      if (/послезавтра/i.test(text)) {
+        return getMoscowDateInfo(2);
+      }
+      if (/завтра/i.test(text)) {
+        return getMoscowDateInfo(1);
+      }
+      if (/сегодня/i.test(text)) {
+        return moscowToday;
+      }
+
       const ruMatch = text.match(
         /(\d{1,2})\s+(января|февраля|марта|апреля|мая|июня|июля|августа|сентября|октября|ноября|декабря)/i
       );
@@ -514,23 +592,20 @@
         const day = ruMatch[1].padStart(2, "0");
         const month = MONTHS_RU[ruMatch[2].toLowerCase()];
         return {
-          dueDate: `2026-${month}-${day}`,
+          dueDate: `${moscowToday.year}-${month}-${day}`,
           dueLabel: `${Number(ruMatch[1])} ${ruMatch[2].toLowerCase()}`
         };
       }
       const isoMatch = text.match(/(\d{4}-\d{2}-\d{2})/);
       if (isoMatch) {
-        return { dueDate: isoMatch[1], dueLabel: isoMatch[1] };
+        return { dueDate: isoMatch[1], dueLabel: formatIsoDateRu(isoMatch[1]) };
       }
       const dotMatch = text.match(/(\d{1,2})\.(\d{1,2})(?:\.(\d{4}))?/);
       if (dotMatch) {
         const day = dotMatch[1].padStart(2, "0");
         const month = dotMatch[2].padStart(2, "0");
-        const year = dotMatch[3] || "2026";
-        return { dueDate: `${year}-${month}-${day}`, dueLabel: `${day}.${month}.${year}` };
-      }
-      if (/завтра/i.test(text)) {
-        return { dueDate: "2026-12-06", dueLabel: "6 декабря" };
+        const year = dotMatch[3] || String(moscowToday.year);
+        return { dueDate: `${year}-${month}-${day}`, dueLabel: formatIsoDateRu(`${year}-${month}-${day}`) };
       }
       return null;
     }
@@ -553,7 +628,7 @@
       return localQuote(profile, draft);
     }
 
-    async function refreshPurchasesForSession(profile, session) {
+    async function refreshPurchasesForSession(profile, session, useServer = appState.useServerApi) {
       const targetDate =
         (session.order && session.order.activeSnapshot && session.order.activeSnapshot.dueDate) ||
         (session.order && session.order.snapshot && session.order.snapshot.dueDate) ||
@@ -564,7 +639,7 @@
         return;
       }
 
-      if (appState.useServerApi) {
+      if (useServer) {
         try {
           session.purchases = await apiRequest(
             "GET",
@@ -584,25 +659,104 @@
     }
 
     async function refreshPurchases(session) {
-      return refreshPurchasesForSession(getCurrentProfile(), session);
+      return refreshPurchasesForSession(getCurrentProfile(), session, appState.useServerApi);
     }
 
     // =========================================================================
-    // 5. ОБРАБОТКА ДИАЛОГА И ВЫЗОВЫ КОНТРАКТА СЕРВЕРА
+    // 5. ОБРАБОТКА ДИАЛОГА (LLM OpenRouter в серверном режиме + демо-фоллбэк)
     // =========================================================================
+    async function handleChatWithLlm(profile, session) {
+      session.isBusy = true;
+      render();
+      try {
+        const llmResult = await apiRequest("POST", "/api/chat", {
+          profile,
+          draft: session.draft,
+          order: session.order,
+          messages: session.messages
+        });
+
+        const nextDraft = llmResult.draft || {};
+        session.draft = {
+          items: Array.isArray(nextDraft.items) ? nextDraft.items : [],
+          dueDate: nextDraft.dueDate || null,
+          dueTime: nextDraft.dueTime || null,
+          dueLabel: nextDraft.dueDate ? formatIsoDateRu(nextDraft.dueDate) : null,
+          dueAt: nextDraft.dueAt || null,
+          requirements: nextDraft.requirements || ""
+        };
+
+        if (session.draft.items.length > 0 && session.draft.dueAt) {
+          try {
+            session.quote = await fetchQuote(profile, session.draft);
+          } catch (err) {
+            session.messages.push({ role: "assistant", text: `⚠️ ${err.message}` });
+            return true;
+          }
+        } else {
+          session.quote = null;
+        }
+
+        if (llmResult.confirmOrder && session.draft.items.length > 0 && session.draft.dueAt) {
+          session.messages.push({
+            role: "assistant",
+            text: llmResult.reply || "Заказ подтверждён! Сохраняю версию и выставляю счёт через MCP ЮKassa."
+          });
+          session.isBusy = false;
+          render();
+          const approved = await approveDraftAsVersion(true);
+          if (approved && session.order && session.order.dueKopecks > 0) {
+            await createPaymentLink(false, true);
+          }
+          return true;
+        }
+
+        // Если все поля есть и сервер вернул расчёт — показываем точные суммы сервера
+        if (session.quote && hasUnapprovedChanges(session)) {
+          const paidKopecks = session.order ? session.order.paidKopecks : 0;
+          const dueKopecks = Math.max(0, session.quote.requiredPrepaymentKopecks - paidKopecks);
+          const summaryNote = session.order
+            ? ` (Расчёт сервера: итог ${formatRub(session.quote.totalKopecks)}, предоплата ${formatRub(session.quote.requiredPrepaymentKopecks)}, оплачено ${formatRub(paidKopecks)}, доплата ${formatRub(dueKopecks)})`
+            : ` (Расчёт сервера: итог ${formatRub(session.quote.totalKopecks)}, предоплата ${formatRub(session.quote.requiredPrepaymentKopecks)})`;
+          session.messages.push({
+            role: "assistant",
+            text: `${llmResult.reply}${summaryNote}`
+          });
+        } else {
+          session.messages.push({ role: "assistant", text: llmResult.reply });
+        }
+        return true;
+      } catch (err) {
+        session.messages.push({
+          role: "assistant",
+          text: `⚠️ Ошибка LLM (${err.message}). Проверьте OPENROUTER_API_KEY в окружении web/app.py.`
+        });
+        return false;
+      } finally {
+        session.isBusy = false;
+        render();
+      }
+    }
+
     async function handleChatSubmit(event) {
       event.preventDefault();
       const input = document.getElementById("chat-input");
       const text = input.value.trim();
-      if (!text) return;
-
       const session = getCurrentSession();
-      const profile = getCurrentProfile();
+      if (!text || session.isBusy) return;
 
+      const profile = getCurrentProfile();
       session.messages.push({ role: "user", text });
       input.value = "";
       render();
 
+      // В режиме «Сервер API» при настроенном OpenRouter используем реальную LLM
+      if (appState.useServerApi && appState.llmConfigured) {
+        await handleChatWithLlm(profile, session);
+        return;
+      }
+
+      // Автономный демо-режим (без серверного LLM)
       const lower = text.toLowerCase();
       const nextDraft = {
         items: session.draft.items.map((i) => ({ ...i })),
@@ -619,7 +773,6 @@
         }
       };
 
-      // 1. Обработка подтверждений ("Да", "Да, такой подойдёт")
       if (isAffirmative(text) && session.pendingClarification) {
         const clarification = session.pendingClarification;
         session.pendingClarification = null;
@@ -652,7 +805,7 @@
         } else if (clarification.type === "confirm_order") {
           session.messages.push({
             role: "assistant",
-            text: "Заказ подтверждён! Сохраняю версию на сервере и запрашиваю счёт через MCP ЮKassa."
+            text: "Заказ подтверждён! Сохраняю версию и запрашиваю счёт через MCP ЮKassa."
           });
           render();
           const approved = await approveDraftAsVersion(true);
@@ -663,7 +816,6 @@
         }
       }
 
-      // 2. Извлечение даты, времени и требований
       const dateInfo = extractDateInfo(text);
       if (dateInfo) {
         nextDraft.dueDate = dateInfo.dueDate;
@@ -686,7 +838,6 @@
         nextDraft.requirements = appendRequirement(nextDraft.requirements, "Без орехов");
       }
 
-      // 3. Сопоставление с каталогом
       for (const product of profile.catalog) {
         if (product.id === "berry-cake" && (lower.includes("торт") || lower.includes("20 порц"))) {
           addItemOnce("berry-cake");
@@ -712,7 +863,6 @@
 
       session.draft = nextDraft;
 
-      // 4. Уточнение недостающих полей
       if (nextDraft.items.length === 0) {
         const available = profile.catalog.map((c) => `«${c.name}»`).join(", ");
         session.messages.push({
@@ -744,7 +894,6 @@
         return;
       }
 
-      // 5. Все поля есть — запрашиваем точный расчёт (/api/quote)
       try {
         session.quote = await fetchQuote(profile, nextDraft);
       } catch (err) {
@@ -1049,7 +1198,9 @@
     }
 
     function switchSeller(shopId) {
-      if (!appState.sessionsByShop[shopId]) return;
+      const modeKey = getActiveModeKey();
+      ensureSessionsForMode(modeKey);
+      if (!appState.sessionsByMode[modeKey][shopId]) return;
       appState.currentShopId = shopId;
       render();
     }
@@ -1057,33 +1208,41 @@
     async function toggleApiMode() {
       appState.useServerApi = document.getElementById("toggle-api-mode").checked;
       document.getElementById("api-base-url").classList.toggle("hidden", !appState.useServerApi);
+
       if (appState.useServerApi) {
+        // Всегда начинаем серверный режим с чистых серверных сессий (не смешиваем с демо)
+        appState.sessionsByMode.server = {};
+        appState.serverRestored = false;
         try {
           const data = await apiRequest("GET", "/api/profiles");
           if (data && Array.isArray(data.profiles) && data.profiles.length > 0) {
             appState.profiles = data.profiles;
-            appState.profiles.forEach((p) => {
-              if (!appState.sessionsByShop[p.shopId]) {
-                appState.sessionsByShop[p.shopId] = createInitialSession(p);
-              }
-            });
           }
+          ensureSessionsForMode("server");
+          await checkLlmStatus();
           await restoreOrdersFromServer();
         } catch (err) {
+          ensureSessionsForMode("server");
+          appState.llmConfigured = false;
           const session = getCurrentSession();
           session.messages.push({
             role: "assistant",
-            text: `⚠️ Не удалось подключиться к серверу API (${err.message}). Проверьте, запущен ли python -m server и настроен ли прокси.`
+            text: `⚠️ Не удалось подключиться к серверу API (${err.message}). Запустите python -m server и python -m web.app.`
           });
         }
+      } else {
+        ensureSessionsForMode("demo");
       }
       render();
     }
 
     function resetCurrentSellerOrder() {
       const profile = getCurrentProfile();
-      saveOrderId(profile.shopId, null);
-      appState.sessionsByShop[profile.shopId] = createInitialSession(profile);
+      const modeKey = getActiveModeKey();
+      if (modeKey === "server") {
+        saveOrderId(profile.shopId, null);
+      }
+      appState.sessionsByMode[modeKey][profile.shopId] = createInitialSession(profile);
       render();
     }
 
@@ -1145,7 +1304,8 @@
       const order = session.order;
       const unapproved = hasUnapprovedChanges(session);
 
-      // Seller Switcher Tabs
+      document.getElementById("chat-submit-btn").disabled = session.isBusy;
+
       document.getElementById("seller-tabs").innerHTML = appState.profiles
         .map((p) => {
           const isActive = p.shopId === appState.currentShopId;
@@ -1165,10 +1325,16 @@
         .join("");
 
       const modeBadge = document.getElementById("mode-badge");
-      modeBadge.textContent = appState.useServerApi ? "Сервер API" : "Демо-режим";
-      modeBadge.className = appState.useServerApi
-        ? "text-[11px] font-medium px-2 py-0.5 rounded-full bg-indigo-100 text-indigo-800 shrink-0"
-        : "text-[11px] font-medium px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 shrink-0";
+      if (appState.useServerApi && appState.llmConfigured) {
+        modeBadge.textContent = "Сервер + LLM";
+        modeBadge.className = "text-[11px] font-medium px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 shrink-0";
+      } else if (appState.useServerApi) {
+        modeBadge.textContent = "Сервер API";
+        modeBadge.className = "text-[11px] font-medium px-2 py-0.5 rounded-full bg-indigo-100 text-indigo-800 shrink-0";
+      } else {
+        modeBadge.textContent = "Демо-режим";
+        modeBadge.className = "text-[11px] font-medium px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 shrink-0";
+      }
 
       document.getElementById("chat-profile-subtitle").textContent =
         `${profile.name} (${profile.shopId}) · Предоплата ${profile.prepaymentPercent}%`;
@@ -1200,7 +1366,6 @@
         .join("");
       chatBox.scrollTop = chatBox.scrollHeight;
 
-      // Order Panel
       const displaySnapshot = !unapproved && order ? order.snapshot : session.quote || localQuote(profile, session.draft);
       const displayState = order && !unapproved ? order.state : "draft";
       const statusMeta = getStatusMeta(displayState);
@@ -1412,7 +1577,6 @@
         }
       `;
 
-      // Procurement Panel
       const procurementBadge = document.getElementById("procurement-active-badge");
       const procurementDate = document.getElementById("procurement-date-label");
       const procurementPanel = document.getElementById("procurement-panel");
