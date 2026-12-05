@@ -19,6 +19,14 @@ ORDER_PATH = re.compile(
 
 class ApiHandler(BaseHTTPRequestHandler):
     def do_GET(self):
+        if urlsplit(self.path).path == "/":
+            try:
+                page = (ROOT / "web/index.html").read_bytes()
+            except FileNotFoundError:
+                self.send_error(404, "web/index.html is missing")
+            else:
+                self.send_payload(200, "text/html; charset=utf-8", page)
+            return
         self.respond()
 
     def do_POST(self):
@@ -35,8 +43,11 @@ class ApiHandler(BaseHTTPRequestHandler):
         except PaymentError as error:
             status, data = 502, {"error": str(error)}
         payload = json.dumps(data, ensure_ascii=False).encode()
+        self.send_payload(status, "application/json; charset=utf-8", payload)
+
+    def send_payload(self, status, content_type, payload):
         self.send_response(status)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Type", content_type)
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(payload)))
         self.end_headers()
