@@ -32,7 +32,7 @@
         </div>
       </div>
 
-      <!-- Dynamic Seller Switcher (built from /api/profiles or role-2/profiles.json) -->
+      <!-- Dynamic Seller Switcher -->
       <div id="seller-tabs" class="flex items-center gap-1.5 bg-slate-100 p-1 rounded-xl"></div>
 
       <!-- Mode Switcher (Demo / Server API) -->
@@ -178,7 +178,6 @@
       }
     ];
 
-    // Быстрые реплики по role-2/demo.txt
     const QUICK_PROMPTS_BY_SHOP = {
       "demo-bakery": [
         "Нужен ягодный торт на 20 порций, самовывоз 7 декабря. Сколько будет стоить?",
@@ -207,8 +206,10 @@
       "декабря": "12"
     };
 
+    const STORAGE_KEY_ORDERS = "zks_order_ids_v1";
+
     // =========================================================================
-    // 2. СОСТОЯНИЕ ПРИЛОЖЕНИЯ (единая структура с сервером Роли 1)
+    // 2. СОСТОЯНИЕ ПРИЛОЖЕНИЯ (синхронизировано с сервером Роли 1)
     // =========================================================================
     const appState = {
       profiles: [],
@@ -226,6 +227,43 @@
         .replace(/'/g, "&#39;");
     }
 
+    function readSavedOrderIds() {
+      try {
+        return JSON.parse(localStorage.getItem(STORAGE_KEY_ORDERS) || "{}");
+      } catch (_err) {
+        return {};
+      }
+    }
+
+    function saveOrderId(shopId, orderId) {
+      try {
+        const map = readSavedOrderIds();
+        if (orderId) {
+          map[shopId] = orderId;
+        } else {
+          delete map[shopId];
+        }
+        localStorage.setItem(STORAGE_KEY_ORDERS, JSON.stringify(map));
+      } catch (_err) {
+        // localStorage может быть недоступен в приватном режиме
+      }
+    }
+
+    function hydrateDraftFromOrder(order) {
+      const snap = order && order.snapshot;
+      if (!snap) return null;
+      const dueAt = snap.dueAt || "";
+      const timeMatch = dueAt.match(/T(\d{2}:\d{2})/);
+      return {
+        items: (snap.items || []).map((i) => ({ catalogId: i.catalogId, quantity: i.quantity })),
+        dueDate: snap.dueDate || null,
+        dueTime: timeMatch ? timeMatch[1] : null,
+        dueLabel: snap.dueDate || null,
+        dueAt: dueAt || null,
+        requirements: snap.requirements || ""
+      };
+    }
+
     function createInitialSession(profile) {
       return {
         shopId: profile.shopId,
@@ -236,19 +274,18 @@
           }
         ],
         draft: {
-          items: [], // [{ catalogId, quantity }]
-          dueDate: null, // "2026-12-07"
-          dueTime: null, // "14:00"
-          dueLabel: null, // "7 декабря"
-          dueAt: null, // "2026-12-07T14:00:00+03:00"
+          items: [],
+          dueDate: null,
+          dueTime: null,
+          dueLabel: null,
+          dueAt: null,
           requirements: ""
         },
-        quote: null, // ответ POST /api/quote
-        order: null, // ответ POST /api/orders, /payment, /check
-        purchases: null, // ответ GET /api/purchases
-        pendingClarification: null, // { type: "item", catalogId } | { type: "confirm_order" }
+        quote: null,
+        order: null,
+        purchases: null,
+        pendingClarification: null,
         isBusy: false,
-        // Локальное хранилище для автономного демо-режима
         demoVersions: [],
         demoPaidKopecks: 0,
         demoActiveVersion: null
@@ -276,7 +313,7 @@
       try {
         data = await response.json();
       } catch (_err) {
-        // пустой или не-JSON ответ
+        // не-JSON ответ
       }
       if (!response.ok) {
         const msg = data && data.error ? data.error : `Ошибка сервера (${response.status})`;
@@ -287,10 +324,34 @@
       return data;
     }
 
+    async function restoreOrdersFromServer() {
+      if (!appState.useServerApi) return;
+      const savedMap = readSavedOrderIds();
+      for (const profile of appState.profiles) {
+        const savedOrderId = savedMap[profile.shopId];
+        if (!savedOrderId) continue;
+        const session = appState.sessionsByShop[profile.shopId];
+        try {
+          const order = await apiRequest("GET", `/api/orders/${encodeURIComponent(savedOrderId)}`);
+          session.order = order;
+          const hydrated = hydrateDraftFromOrder(order);
+          if (hydrated) {
+            session.draft = hydrated;
+          }
+          await refreshPurchasesForSession(profile, session);
+          session.messages.push({
+            role: "assistant",
+            text: `🔄 Восстановлен заказ (версия v${order.version}) с сервера после обновления страницы.`
+          });
+        } catch (_err) {
+          saveOrderId(profile.shopId, null);
+        }
+      }
+    }
+
     async function initApp() {
       let loadedProfiles = null;
 
-      // Если страница открыта через прокси/сервер, проверяем /api/profiles автоматически
       if (window.location.protocol.startsWith("http")) {
         try {
           const data = await apiRequest("GET", "/api/profiles");
@@ -301,7 +362,7 @@
             document.getElementById("api-base-url").classList.remove("hidden");
           }
         } catch (_err) {
-          // Сервер недоступен — остаёмся в демо-режиме
+          // Остаёмся в демо-режиме
         }
       }
 
@@ -326,6 +387,8 @@
         }
       });
       appState.currentShopId = appState.profiles[0].shopId;
+
+      await restoreOrdersFromServer();
       render();
     }
 
@@ -490,8 +553,7 @@
       return localQuote(profile, draft);
     }
 
-    async function refreshPurchases(session) {
-      const profile = getCurrentProfile();
+    async function refreshPurchasesForSession(profile, session) {
       const targetDate =
         (session.order && session.order.activeSnapshot && session.order.activeSnapshot.dueDate) ||
         (session.order && session.order.snapshot && session.order.snapshot.dueDate) ||
@@ -509,7 +571,7 @@
             `/api/purchases?shopId=${encodeURIComponent(profile.shopId)}&date=${encodeURIComponent(targetDate)}`
           );
         } catch (_err) {
-          // Отобразим activeSnapshot при временной недоступности
+          // Фоллбэк на activeSnapshot
         }
       } else {
         const activeSnap = session.order ? session.order.activeSnapshot : null;
@@ -519,6 +581,10 @@
           materials: activeSnap ? activeSnap.materials : []
         };
       }
+    }
+
+    async function refreshPurchases(session) {
+      return refreshPurchasesForSession(getCurrentProfile(), session);
     }
 
     // =========================================================================
@@ -742,9 +808,9 @@
             payload.expectedVersion = session.order.version;
           }
           session.order = await apiRequest("POST", "/api/orders", payload);
+          saveOrderId(profile.shopId, session.order.orderId);
           await refreshPurchases(session);
         } else {
-          // Автономный демо-режим повторяет логику server/orders.py
           const snapshot = localQuote(profile, session.draft);
           const nextNum = session.demoVersions.length + 1;
           const versionObj = { number: nextNum, snapshot, payment: null };
@@ -813,7 +879,7 @@
         await refreshPurchases(session);
         render();
       } catch (_err) {
-        // игнорируем при ручном обновлении
+        // игнорируем
       }
     }
 
@@ -841,7 +907,6 @@
             });
           }
         } else {
-          // Демо-режим
           const currentVer = session.demoVersions[order.version - 1];
           if (currentVer.payment && currentVer.payment.url && currentVer.payment.status !== "review") {
             if (!silentOnReuse) {
@@ -939,7 +1004,6 @@
             });
           }
         } else {
-          // Демо-режим
           const pay = order.payment;
           if (!pay) return;
           if (order.state === "review") {
@@ -1004,6 +1068,7 @@
               }
             });
           }
+          await restoreOrdersFromServer();
         } catch (err) {
           const session = getCurrentSession();
           session.messages.push({
@@ -1017,6 +1082,7 @@
 
     function resetCurrentSellerOrder() {
       const profile = getCurrentProfile();
+      saveOrderId(profile.shopId, null);
       appState.sessionsByShop[profile.shopId] = createInitialSession(profile);
       render();
     }
@@ -1098,7 +1164,6 @@
         })
         .join("");
 
-      // Mode badge
       const modeBadge = document.getElementById("mode-badge");
       modeBadge.textContent = appState.useServerApi ? "Сервер API" : "Демо-режим";
       modeBadge.className = appState.useServerApi
@@ -1108,7 +1173,6 @@
       document.getElementById("chat-profile-subtitle").textContent =
         `${profile.name} (${profile.shopId}) · Предоплата ${profile.prepaymentPercent}%`;
 
-      // Quick prompts
       const prompts = QUICK_PROMPTS_BY_SHOP[profile.shopId] || [];
       document.getElementById("quick-prompts").innerHTML = prompts
         .map(
@@ -1117,7 +1181,6 @@
         )
         .join("");
 
-      // Chat messages
       const chatBox = document.getElementById("chat-messages");
       chatBox.innerHTML = session.messages
         .map((m) => {
@@ -1144,9 +1207,14 @@
       const paidKopecks = order ? order.paidKopecks : 0;
       const dueKopecks = Math.max(0, displaySnapshot.requiredPrepaymentKopecks - paidKopecks);
 
-      document.getElementById("order-version-badge").textContent = order
-        ? `Версия v${order.version}`
-        : "Черновик";
+      const activeVerLabel = order && order.activeVersion ? `v${order.activeVersion}` : "нет";
+      const currentVerLabel = order ? `v${order.version}` : "черновик";
+      document.getElementById("order-version-badge").textContent =
+        order && order.activeVersion && order.version > order.activeVersion
+          ? `Активна ${activeVerLabel} → Новая ${currentVerLabel}`
+          : order
+            ? `Версия ${currentVerLabel}`
+            : "Черновик";
 
       const deadlineText = session.draft.dueDate
         ? session.draft.dueTime
@@ -1154,12 +1222,34 @@
           : session.draft.dueLabel || session.draft.dueDate
         : "Не указан";
 
+      const showVersionDiff =
+        order &&
+        order.activeSnapshot &&
+        (unapproved || (order.activeVersion && order.version > order.activeVersion));
+
       const orderPanel = document.getElementById("order-panel");
       orderPanel.innerHTML = `
         <div class="p-3 rounded-xl border ${statusMeta.badgeClass}">
           <div class="text-xs font-bold uppercase tracking-wide">${escapeHtml(statusMeta.label)}</div>
           <div class="text-xs mt-0.5 opacity-90">${escapeHtml(statusMeta.desc)}</div>
         </div>
+
+        ${
+          showVersionDiff
+            ? `<div class="grid grid-cols-2 gap-2 text-xs">
+                <div class="bg-emerald-50 p-2.5 rounded-xl border border-emerald-200">
+                  <div class="text-emerald-700 font-semibold">Активная версия v${order.activeVersion}</div>
+                  <div class="text-slate-800 mt-0.5">${escapeHtml(order.activeSnapshot.items.map((i) => i.name).join(" + "))}</div>
+                  <div class="font-bold text-emerald-900 mt-1">${formatRub(order.activeSnapshot.totalKopecks)}</div>
+                </div>
+                <div class="bg-orange-50 p-2.5 rounded-xl border border-orange-200">
+                  <div class="text-orange-700 font-semibold">${unapproved ? `Черновик v${order.version + 1}` : `Новая версия v${order.version}`}</div>
+                  <div class="text-slate-800 mt-0.5">${escapeHtml(displaySnapshot.items.map((i) => i.name).join(" + "))}</div>
+                  <div class="font-bold text-orange-900 mt-1">${formatRub(displaySnapshot.totalKopecks)}</div>
+                </div>
+              </div>`
+            : ""
+        }
 
         <div class="grid grid-cols-2 gap-2 text-xs">
           <div class="bg-slate-50 p-2.5 rounded-xl border border-slate-100">
