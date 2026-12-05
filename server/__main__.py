@@ -8,6 +8,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
+from server.chat import chat_status, handle_chat
 from server.orders import OrderError, Orders, quote
 from server.payments import PaymentError, PaymentUnavailable, YooKassa
 
@@ -74,6 +75,8 @@ class ApiHandler(BaseHTTPRequestHandler):
         if self.command == "GET":
             if path == "/health":
                 return {"status": "ok"}
+            if path == "/api/chat/status":
+                return chat_status()
             if path == "/api/profiles":
                 return {"profiles": list(orders.profiles.values())}
             if path == "/api/purchases":
@@ -89,6 +92,8 @@ class ApiHandler(BaseHTTPRequestHandler):
                     "date": due_date,
                     "materials": orders.purchase(shop_id, due_date),
                 }
+        if self.command == "POST" and path == "/api/chat":
+            return handle_chat(orders, self.body())
         if self.command == "POST" and path in {"/api/quote", "/api/orders"}:
             data = self.body()
             draft = data.get("draft")
