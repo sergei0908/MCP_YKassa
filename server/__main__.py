@@ -6,13 +6,18 @@ import sys
 from datetime import date
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from threading import Event, Thread
 from urllib.parse import parse_qs, urlsplit
 
 from server.chat import chat_status, handle_chat
-from server.orders import OrderError, Orders, quote
+from server.orders import OrderError, Orders, StockShortage
 from server.payments import PaymentError, PaymentUnavailable, YooKassa
 
 ROOT = Path(__file__).resolve().parents[1]
+WEB_FILES = {
+    "/": ("index.html", "text/html; charset=utf-8"),
+    "/stock.js": ("stock.js", "text/javascript; charset=utf-8"),
+}
 ORDER_PATH = re.compile(
     r"/api/orders/([a-f0-9]{32})(?:/versions/([1-9][0-9]{0,8})/(payment|check))?"
 )
@@ -20,23 +25,32 @@ ORDER_PATH = re.compile(
 
 class ApiHandler(BaseHTTPRequestHandler):
     def do_GET(self):
-        if urlsplit(self.path).path == "/":
+        if asset := WEB_FILES.get(urlsplit(self.path).path):
+            filename, content_type = asset
             try:
-                page = (ROOT / "web/index.html").read_bytes()
+                page = (ROOT / "web" / filename).read_bytes()
             except FileNotFoundError:
-                self.send_error(404, "web/index.html is missing")
+                self.send_error(404)
             else:
-                self.send_payload(200, "text/html; charset=utf-8", page)
+                self.send_payload(200, content_type, page)
             return
         self.respond()
 
     def do_POST(self):
         self.respond()
 
+    def do_PUT(self):
+        self.respond()
+
     def respond(self):
         try:
             data = self.dispatch()
             status = 200
+        except StockShortage as error:
+            status, data = (
+                error.status,
+                {"error": str(error), "code": "stock_shortage", "stock": error.stock},
+            )
         except OrderError as error:
             status, data = error.status, {"error": str(error)}
         except PaymentUnavailable as error:
@@ -79,6 +93,8 @@ class ApiHandler(BaseHTTPRequestHandler):
                 return chat_status()
             if path == "/api/profiles":
                 return {"profiles": list(orders.profiles.values())}
+            if path == "/api/inventory":
+                return orders.get_inventory(parse_qs(url.query).get("shopId", [""])[0])
             if path == "/api/purchases":
                 query = parse_qs(url.query)
                 shop_id = query.get("shopId", [""])[0]
@@ -94,15 +110,24 @@ class ApiHandler(BaseHTTPRequestHandler):
                 }
         if self.command == "POST" and path == "/api/chat":
             return handle_chat(orders, self.body())
+        if self.command == "PUT" and path == "/api/inventory":
+            data = self.body()
+            return orders.set_inventory(data.get("shopId"), data.get("materials"))
         if self.command == "POST" and path in {"/api/quote", "/api/orders"}:
             data = self.body()
             draft = data.get("draft")
             if not isinstance(draft, dict):
                 raise OrderError("Передайте объект draft")
             shop_id = data.get("shopId")
-            if path == "/api/quote":
-                return quote(orders.profile(shop_id), draft)
             order_id = data.get("orderId")
+            if path == "/api/quote":
+                return orders.quote(shop_id, draft, order_id)
+            request_id = data.get("requestId")
+            if request_id is not None and (
+                not isinstance(request_id, str)
+                or not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", request_id)
+            ):
+                raise OrderError("Некорректный ключ согласования")
             expected_version = data.get("expectedVersion")
             if order_id is not None and (
                 not isinstance(order_id, str)
@@ -111,7 +136,9 @@ class ApiHandler(BaseHTTPRequestHandler):
                 or expected_version < 1
             ):
                 raise OrderError("Укажите orderId и целый номер expectedVersion")
-            return orders.approve(shop_id, draft, order_id, expected_version)
+            return orders.approve(
+                shop_id, draft, order_id, expected_version, request_id
+            )
         match = ORDER_PATH.fullmatch(path)
         if match:
             order_id, version, action = match.groups()
@@ -148,12 +175,27 @@ def main():
     database.parent.mkdir(parents=True, exist_ok=True)
     with ThreadingHTTPServer(("127.0.0.1", args.port), ApiHandler) as server:
         server.orders = Orders(database, profiles)
+        stop = Event()
+        reconciler = Thread(
+            target=reconcile_stock,
+            args=(server.orders, stop),
+            name="stock-payments",
+            daemon=True,
+        )
+        reconciler.start()
         print(f"Заказ к сроку: http://127.0.0.1:{server.server_port}", flush=True)
         try:
             server.serve_forever()
         except KeyboardInterrupt:
             pass
+        finally:
+            stop.set()
     return 0
+
+
+def reconcile_stock(orders, stop):
+    while not stop.wait(30):
+        orders.reconcile_stock_payments()
 
 
 if __name__ == "__main__":

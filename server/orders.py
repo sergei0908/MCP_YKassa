@@ -6,6 +6,7 @@ from datetime import UTC, datetime, timedelta, timezone
 from urllib.parse import urlsplit
 from uuid import uuid4
 
+from server import inventory
 from server.payments import PaymentError, ReceiptRequired, YooKassa
 
 MOSCOW = timezone(timedelta(hours=3))
@@ -42,6 +43,12 @@ class OrderError(Exception):
     def __init__(self, message, status=400):
         super().__init__(message)
         self.status = status
+
+
+class StockShortage(OrderError):
+    def __init__(self, stock):
+        super().__init__("Недостаточно сырья для согласования заказа", 409)
+        self.stock = stock
 
 
 def quote(profile, draft):
@@ -92,6 +99,14 @@ def quote(profile, draft):
                 material["quantity"] * quantity
             )
     total = sum(line["unitPriceKopecks"] * line["quantity"] for line in lines)
+    material_list = material_rows(materials)
+    material_ids = {
+        (item["name"], item["unit"]): item["id"]
+        for item in inventory.materials(profile)
+    }
+    for row in material_list:
+        if material_id := material_ids.get((row["name"], row["unit"])):
+            row["materialId"] = material_id
     return {
         "items": lines,
         "dueAt": due.isoformat(),
@@ -99,7 +114,7 @@ def quote(profile, draft):
         "requirements": requirements.strip(),
         "totalKopecks": total,
         "requiredPrepaymentKopecks": (total * profile["prepaymentPercent"] + 99) // 100,
-        "materials": material_rows(materials),
+        "materials": material_list,
     }
 
 
@@ -116,7 +131,10 @@ class Orders:
         self.profiles = {profile["shopId"]: profile for profile in profiles}
         self.gateway = gateway
         with self.transaction() as connection:
-            connection.executescript(SCHEMA)
+            connection.executescript(SCHEMA + inventory.SCHEMA)
+        with self.transaction(write=True) as connection:
+            for profile in self.profiles.values():
+                inventory.seed(connection, profile)
 
     @contextmanager
     def transaction(self, *, write=False):
@@ -182,7 +200,7 @@ class Orders:
                 if active is None
                 else "awaiting_additional_payment"
             )
-        return {
+        result = {
             "orderId": order_id,
             "shopId": order["shop_id"],
             "version": latest["number"],
@@ -196,6 +214,9 @@ class Orders:
             "state": state,
             "payment": self.payment_view(payment),
         }
+        if inventory.materials(self.profiles.get(order["shop_id"], {})):
+            result["reservations"] = inventory.order_stock(connection, order_id)
+        return result
 
     @staticmethod
     def payment_view(payment):
@@ -213,9 +234,130 @@ class Orders:
         with self.transaction() as connection:
             return self.view(connection, order_id)
 
-    def approve(self, shop_id, draft, order_id=None, expected_version=None):
-        snapshot = quote(self.profile(shop_id), draft)
+    def get_inventory(self, shop_id):
+        profile = self.profile(shop_id)
+        with self.transaction() as connection:
+            return {
+                "shopId": shop_id,
+                "materials": inventory.stock_rows(connection, profile),
+            }
+
+    def set_inventory(self, shop_id, updates):
+        profile = self.profile(shop_id)
+        if not isinstance(updates, list) or not updates:
+            raise OrderError("Укажите фактические остатки")
         with self.transaction(write=True) as connection:
+            balances = {
+                row["materialId"]: row
+                for row in inventory.stock_rows(connection, profile)
+            }
+            changed = set()
+            for update in updates:
+                if not isinstance(update, dict):
+                    raise OrderError("Укажите материал и остаток")
+                material, on_hand = update.get("materialId"), update.get("onHand")
+                if (
+                    not isinstance(material, str)
+                    or material not in balances
+                    or material in changed
+                ):
+                    raise OrderError("Укажите каждый складской материал один раз")
+                if type(on_hand) is not int or not 0 <= on_hand < 2**53:
+                    raise OrderError("Остаток должен быть неотрицательным целым числом")
+                balance = balances[material]
+                if on_hand < balance["held"] + balance["committed"]:
+                    raise OrderError(
+                        f"Остаток «{balance['name']}» ниже занятого количества", 409
+                    )
+                connection.execute(
+                    "UPDATE inventory SET on_hand = ? WHERE shop_id = ? AND material_id = ?",
+                    (on_hand, shop_id, material),
+                )
+                changed.add(material)
+            return {
+                "shopId": shop_id,
+                "materials": inventory.stock_rows(connection, profile),
+            }
+
+    @staticmethod
+    def stock_options(connection, profile, order_id, snapshot, replaceable_hold=None):
+        shortages = inventory.shortage_rows(
+            connection, profile, order_id, snapshot, replaceable_hold=replaceable_hold
+        )
+        result = {
+            "available": not shortages,
+            "shortages": shortages,
+            "alternative": None,
+        }
+        if shortages:
+            replacements = profile.get("stockSubstitutions", {})
+            items = [
+                {
+                    "catalogId": replacements.get(item["catalogId"], item["catalogId"]),
+                    "quantity": item["quantity"],
+                }
+                for item in snapshot["items"]
+            ]
+            if any(
+                new["catalogId"] != old["catalogId"]
+                for new, old in zip(items, snapshot["items"], strict=True)
+            ):
+                draft = {
+                    "items": items,
+                    "dueAt": snapshot["dueAt"],
+                    "requirements": snapshot["requirements"],
+                }
+                alternative = quote(profile, draft)
+                if not inventory.shortage_rows(
+                    connection,
+                    profile,
+                    order_id,
+                    alternative,
+                    replaceable_hold=replaceable_hold,
+                ):
+                    result["alternative"] = {"draft": draft, "quote": alternative}
+        return result
+
+    def quote(self, shop_id, draft, order_id=None):
+        profile = self.profile(shop_id)
+        snapshot = quote(profile, draft)
+        if inventory.materials(profile):
+            with self.transaction() as connection:
+                replaceable_hold = None
+                if order_id is not None:
+                    if not isinstance(order_id, str):
+                        raise OrderError("Некорректный номер заказа")
+                    order, versions = self.load(connection, order_id)
+                    if order["shop_id"] != shop_id:
+                        raise OrderError("Заказ принадлежит другому продавцу", 409)
+                    latest = versions[-1]["number"]
+                    if not self.payment(connection, order_id, latest):
+                        replaceable_hold = latest
+                snapshot["stock"] = self.stock_options(
+                    connection, profile, order_id, snapshot, replaceable_hold
+                )
+        return snapshot
+
+    def approve(
+        self, shop_id, draft, order_id=None, expected_version=None, request_id=None
+    ):
+        profile = self.profile(shop_id)
+        snapshot = quote(profile, draft)
+        request = json.dumps(
+            [order_id, expected_version, snapshot], ensure_ascii=False, sort_keys=True
+        )
+        with self.transaction(write=True) as connection:
+            if request_id:
+                previous = connection.execute(
+                    "SELECT order_id, request FROM order_approvals WHERE shop_id = ? AND request_id = ?",
+                    (shop_id, request_id),
+                ).fetchone()
+                if previous:
+                    if previous["request"] != request:
+                        raise OrderError(
+                            "Ключ уже использован для другого согласования", 409
+                        )
+                    return self.view(connection, previous["order_id"])
             if order_id is None:
                 order_id = uuid4().hex
                 connection.execute(
@@ -227,31 +369,57 @@ class Orders:
                 latest = versions[-1]
                 if order["shop_id"] != shop_id:
                     raise OrderError("Продавец согласованного заказа не меняется", 409)
-                if expected_version == latest["number"] and snapshot == json.loads(
-                    latest["snapshot"]
+                payment = self.payment(connection, order_id, latest["number"])
+                if (
+                    expected_version == latest["number"]
+                    and snapshot == json.loads(latest["snapshot"])
+                    and (not payment or payment["status"] != "canceled")
                 ):
+                    if request_id:
+                        connection.execute(
+                            "INSERT INTO order_approvals VALUES (?, ?, ?, ?, ?)",
+                            (shop_id, request_id, order_id, latest["number"], request),
+                        )
                     return self.view(connection, order_id)
                 if expected_version != latest["number"]:
                     raise OrderError(
                         "Заказ уже изменился, обновите версию на экране", 409
                     )
-                payment = self.payment(connection, order_id, latest["number"])
                 if payment and payment["status"] not in {"succeeded", "canceled"}:
                     raise OrderError(
                         "Сначала проверьте состояние открытого платежа", 409
                     )
                 number = latest["number"] + 1
+                inventory.release(connection, order_id, latest["number"])
+            if inventory.materials(profile):
+                stock = self.stock_options(connection, profile, order_id, snapshot)
+                if not stock["available"]:
+                    raise StockShortage(stock)
             required = snapshot["requiredPrepaymentKopecks"]
             connection.execute(
                 "INSERT INTO versions VALUES (?, ?, ?, ?)",
                 (order_id, number, json.dumps(snapshot, ensure_ascii=False), required),
             )
             if self.paid(connection, order_id) >= required:
+                self.activate(connection, profile, order_id, number, snapshot)
+            elif inventory.materials(profile):
+                inventory.hold(connection, profile, order_id, number, snapshot)
+            if request_id:
                 connection.execute(
-                    "UPDATE orders SET active_version = ? WHERE id = ?",
-                    (number, order_id),
+                    "INSERT INTO order_approvals VALUES (?, ?, ?, ?, ?)",
+                    (shop_id, request_id, order_id, number, request),
                 )
             return self.view(connection, order_id)
+
+    @staticmethod
+    def activate(connection, profile, order_id, version, snapshot):
+        updated = connection.execute(
+            "UPDATE orders SET active_version = ? WHERE id = ? "
+            "AND (active_version IS NULL OR active_version < ?)",
+            (version, order_id, version),
+        )
+        if updated.rowcount and inventory.materials(profile):
+            inventory.commit(connection, profile, order_id, version, snapshot)
 
     def purchase(self, shop_id, due_date):
         self.profile(shop_id)
@@ -348,6 +516,26 @@ class Orders:
             )
             return self.payment_result(connection, order_id, number)
 
+    def reconcile_stock_payments(self):
+        with self.transaction() as connection:
+            waiting = connection.execute(
+                """
+                SELECT p.order_id, p.version FROM payments AS p
+                WHERE p.provider_id IS NOT NULL
+                    AND p.status IN ('pending', 'waiting_for_capture', 'review')
+                    AND EXISTS (
+                        SELECT 1 FROM stock_reservations AS s
+                        WHERE s.order_id = p.order_id AND s.version = p.version AND s.status = 'held'
+                    )
+                """
+            ).fetchall()
+        for payment in waiting:
+            try:
+                self.check_payment(payment["order_id"], payment["version"])
+            except PaymentError:
+                # The next pass can retry a read. The reservation stays in place.
+                continue
+
     def record_payment(self, order_id, number, result, *, verified=False):
         with self.transaction(write=True) as connection:
             order, version, payment = self.payment_state(connection, order_id, number)
@@ -405,9 +593,13 @@ class Orders:
                 status == "succeeded"
                 and self.paid(connection, order_id) >= version["required_kopecks"]
             ):
-                connection.execute(
-                    "UPDATE orders SET active_version = ? WHERE id = ? "
-                    "AND (active_version IS NULL OR active_version < ?)",
-                    (number, order_id, number),
+                self.activate(
+                    connection,
+                    self.profiles.get(order["shop_id"], {}),
+                    order_id,
+                    number,
+                    json.loads(version["snapshot"]),
                 )
+            elif status == "canceled":
+                inventory.release(connection, order_id, number)
             return self.payment_result(connection, order_id, number)
